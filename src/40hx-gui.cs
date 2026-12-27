@@ -175,6 +175,7 @@ L1:
 public class FanFloorKeeper
 {
     volatile bool running;
+    volatile bool fixedMode;
     volatile int floor = -1;
     Thread thread;
     ManualResetEvent stopEvent;
@@ -187,11 +188,18 @@ public class FanFloorKeeper
     }
 
     public bool IsRunning { get { return running; } }
+    public bool IsFixed { get { return running && fixedMode; } }
 
     public void Start(int pct)
     {
-        if (pct < 0 || pct > 100) throw new Exception("风扇下限必须在 0-100 之间");
+        Start(pct, false);
+    }
+
+    public void Start(int pct, bool fixedSpeed)
+    {
+        if (pct < 0 || pct > 100) throw new Exception("风扇转速必须在 0-100 之间");
         floor = pct;
+        fixedMode = fixedSpeed;
         if (running) return;
         running = true;
         stopEvent = new ManualResetEvent(false);
@@ -218,12 +226,12 @@ public class FanFloorKeeper
         {
             try
             {
-                string state = Core.FanFloorStep(floor);
-                if (state != last) { Emit("风扇下限 " + floor + "%: " + state); last = state; }
+                string state = fixedMode ? Core.FanLockStep(floor) : Core.FanFloorStep(floor);
+                if (state != last) { Emit((fixedMode ? "风扇固定 " : "风扇下限 ") + floor + "%: " + state); last = state; }
             }
             catch (Exception ex)
             {
-                string e = "风扇下限错误: " + ex.Message;
+                string e = "风扇错误: " + ex.Message;
                 if (e != last) { Emit(e); last = e; }
             }
             var ev = stopEvent;
@@ -401,6 +409,26 @@ public static class Core
                 return "保持 " + floorPct + "%（自动目标 " + target + "%）";
             }
             return "自动 " + target + "%";
+        }
+    }
+
+    public static string FanLockStep(int pct)
+    {
+        if (pct < 0 || pct > 100) throw new Exception("风扇转速必须在 0-100 之间");
+        lock (NvmlLock)
+        {
+            IntPtr h = Device();
+            uint n;
+            int r = Nvml.nvmlDeviceGetNumFans(h, out n);
+            if (r != 0 || n == 0) return "读取风扇数量失败 " + r;
+            for (uint i = 0; i < n; i++)
+            {
+                int sr = Nvml.nvmlDeviceSetFanSpeed_v2(h, i, (uint)pct);
+                if (sr != 0) return "设置失败 " + sr;
+            }
+            uint s;
+            if (Nvml.nvmlDeviceGetFanSpeed_v2(h, 0, out s) == 0) return "固定 " + pct + "%（当前 " + s + "%）";
+            return "固定 " + pct + "%";
         }
     }
 
@@ -756,6 +784,7 @@ public class PanelConfig
     public bool CoreEnabled;
     public bool CoreFixed;
     public int FanFloor = -1;
+    public bool FanFixed;
 
     public static string FilePath
     {
@@ -786,6 +815,7 @@ public class PanelConfig
                     case "coreEnabled": c.CoreEnabled = v == "1" || (bool.TryParse(v, out b) && b); break;
                     case "coreFixed": c.CoreFixed = v == "1" || (bool.TryParse(v, out b) && b); break;
                     case "fanFloor": if (int.TryParse(v, out n)) c.FanFloor = n; break;
+                    case "fanFixed": c.FanFixed = v == "1" || (bool.TryParse(v, out b) && b); break;
                 }
             }
         }
@@ -802,7 +832,8 @@ public class PanelConfig
             "core=" + CoreValue,
             "coreEnabled=" + (CoreEnabled ? "1" : "0"),
             "coreFixed=" + (CoreFixed ? "1" : "0"),
-            "fanFloor=" + FanFloor
+            "fanFloor=" + FanFloor,
+            "fanFixed=" + (FanFixed ? "1" : "0")
         };
         File.WriteAllLines(FilePath, lines, Encoding.UTF8);
     }
@@ -910,8 +941,8 @@ public class MainForm : Form
     TrackBar trkPower, trkFan, trkGfx;
     NumericUpDown numPower, numFan, numGfx;
     TextBox txtLog;
-    Button btnBurn;
-    CheckBox chkGfxFixed, chkKeep;
+    Button btnBurn, btnFan;
+    CheckBox chkGfxFixed, chkFanFixed, chkKeep;
     Burner burner = new Burner();
     FanFloorKeeper fanKeeper = new FanFloorKeeper();
     System.Windows.Forms.Timer timer;
@@ -937,7 +968,7 @@ public class MainForm : Form
         }
         GuiApp.LogPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "40hx.log");
         Text = "40HX Control Panel";
-        ClientSize = new Size(S(560), S(800));
+        ClientSize = new Size(S(560), S(820));
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
@@ -971,19 +1002,22 @@ public class MainForm : Form
         gbPower.Controls.AddRange(new Control[] { trkPower, numPower, btnPower });
         Controls.Add(gbPower);
 
-        var gbFan = new GroupBox { Text = "风扇下限（自动温控为主）", Bounds = R(12, 288, 536, 84) };
+        var gbFan = new GroupBox { Text = "风扇转速（自动温控 / 下限 / 固定）", Bounds = R(12, 288, 536, 104) };
         trkFan = new TrackBar { Bounds = R(14, 30, 230, 45), TickFrequency = 5, LargeChange = 5, SmallChange = 1, Minimum = 0, Maximum = 100 };
         trkFan.ValueChanged += (s, e) => { if (!loading) numFan.Value = trkFan.Value; };
         numFan = new NumericUpDown { Bounds = R(256, 30, 60, 26), Minimum = 0, Maximum = 100, Increment = 1 };
         numFan.ValueChanged += (s, e) => { if (!loading) trkFan.Value = (int)numFan.Value; };
-        var btnFan = new Button { Text = "应用下限", Bounds = R(324, 28, 88, 30) };
+        btnFan = new Button { Text = "应用下限", Bounds = R(324, 28, 88, 30) };
         btnFan.Click += (s, e) => Run(() =>
         {
             int pct = (int)numFan.Value;
-            fanKeeper.Start(pct);
+            bool fixedMode = chkFanFixed.Checked;
+            if (fixedMode && !ConfirmFanFixed(pct)) return;
+            fanKeeper.Start(pct, fixedMode);
             config.FanFloor = pct;
+            config.FanFixed = fixedMode;
             SaveIfKeep();
-            Log("风扇下限设为 " + pct + "%（自动温控可超过该值）");
+            Log(fixedMode ? "风扇固定为 " + pct + "%（高风险：不随温度自动升速）" : "风扇下限设为 " + pct + "%（自动温控可超过该值）");
             UpdateKeepTask();
         });
         var btnAuto = new Button { Text = "自动温控", Bounds = R(420, 28, 104, 30) };
@@ -992,19 +1026,27 @@ public class MainForm : Form
             fanKeeper.Stop();
             Core.FanAuto();
             config.FanFloor = -1;
+            config.FanFixed = false;
+            chkFanFixed.Checked = false;
             SaveIfKeep();
-            Log("风扇下限已关闭，恢复自动温控");
+            Log("风扇自动温控已恢复");
             UpdateKeepTask();
         });
-        gbFan.Controls.AddRange(new Control[] { trkFan, numFan, btnFan, btnAuto });
+        chkFanFixed = new CheckBox { Text = "锁定固定转速", Bounds = R(14, 72, 120, 24) };
+        var lblFanWarn = new Label { Text = "高风险：固定转速不随温度自动升速，可能过热", Bounds = R(140, 74, 382, 18), ForeColor = Color.DarkRed, AutoSize = false };
+        chkFanFixed.CheckedChanged += (s, e) =>
+        {
+            btnFan.Text = chkFanFixed.Checked ? "应用固定" : "应用下限";
+        };
+        gbFan.Controls.AddRange(new Control[] { trkFan, numFan, btnFan, btnAuto, chkFanFixed, lblFanWarn });
         Controls.Add(gbFan);
 
-        var gbClock = new GroupBox { Text = "核心频率下限 (MHz)", Bounds = R(12, 380, 536, 104) };
+        var gbClock = new GroupBox { Text = "核心频率（下限 / 固定）(MHz)", Bounds = R(12, 400, 536, 104) };
         trkGfx = new TrackBar { Bounds = R(14, 30, 230, 45), Minimum = 300, Maximum = 2100, TickFrequency = 100, LargeChange = 50, SmallChange = 10 };
         trkGfx.ValueChanged += (s, e) => { if (!loading) numGfx.Value = trkGfx.Value; };
         numGfx = new NumericUpDown { Bounds = R(256, 30, 60, 26), Minimum = 300, Maximum = 2100, Increment = 10 };
         numGfx.ValueChanged += (s, e) => { if (!loading) trkGfx.Value = (int)numGfx.Value; };
-        var btnGfx = new Button { Text = "应用", Bounds = R(324, 28, 76, 30) };
+        var btnGfx = new Button { Text = "应用下限", Bounds = R(324, 28, 76, 30) };
         btnGfx.Click += (s, e) => Run(() =>
         {
             int v = (int)numGfx.Value;
@@ -1028,15 +1070,20 @@ public class MainForm : Form
         {
             Core.ResetGpuClock();
             config.CoreEnabled = false;
+            config.CoreFixed = false;
+            loading = true;
+            chkGfxFixed.Checked = false;
+            loading = false;
             SaveIfKeep();
             Log("核心频率已恢复默认（-rgc）");
         });
-        chkGfxFixed = new CheckBox { Text = "固定值锁定", Bounds = R(14, 72, 110, 24) };
-        var lblGfxHint = new Label { Text = "作用：缓解低功耗档位切换造成的闪屏/顿挫；建议 900", Bounds = R(130, 74, 394, 18), ForeColor = SystemColors.GrayText, AutoSize = false };
+        chkGfxFixed = new CheckBox { Text = "锁定为固定频率", Bounds = R(14, 72, 140, 24) };
+        chkGfxFixed.CheckedChanged += (s, e) => { btnGfx.Text = chkGfxFixed.Checked ? "应用固定" : "应用下限"; };
+        var lblGfxHint = new Label { Text = "作用：缓解低功耗档位切换造成的闪屏/顿挫；建议 900", Bounds = R(160, 74, 364, 18), ForeColor = SystemColors.GrayText, AutoSize = false };
         gbClock.Controls.AddRange(new Control[] { trkGfx, numGfx, btnGfx, btnGfxReset, chkGfxFixed, lblGfxHint });
         Controls.Add(gbClock);
 
-        var gbStripe = new GroupBox { Text = "显存恒频 7001（V19 补丁）", Bounds = R(12, 492, 536, 102) };
+        var gbStripe = new GroupBox { Text = "显存恒频 7001（V19 补丁）", Bounds = R(12, 512, 536, 102) };
         lblStripe = AddLabel(gbStripe, 14, 22, 500);
         var btnStripeApply = new Button { Text = "应用 7001", Bounds = R(14, 48, 140, 28) };
         btnStripeApply.Click += (s, e) => Run(() =>
@@ -1064,15 +1111,15 @@ public class MainForm : Form
         gbStripe.Controls.AddRange(new Control[] { lblStripe, btnStripeApply, btnStripeUndo, lblStripeHint, lblStripeWarn });
         Controls.Add(gbStripe);
 
-        btnBurn = new Button { Text = "满载测试", Bounds = R(12, 602, 150, 30) };
+        btnBurn = new Button { Text = "满载测试", Bounds = R(12, 622, 150, 30) };
         btnBurn.Click += (s, e) => ToggleBurn();
-        var btnRefresh = new Button { Text = "刷新", Bounds = R(448, 602, 76, 30) };
+        var btnRefresh = new Button { Text = "刷新", Bounds = R(448, 622, 76, 30) };
         btnRefresh.Click += (s, e) => RefreshStatus();
-        chkKeep = new CheckBox { Text = "开机保持（风扇下限才需后台）", Bounds = R(170, 604, 260, 24) };
+        chkKeep = new CheckBox { Text = "开机保持（风扇下限/固定才需后台）", Bounds = R(170, 624, 260, 24) };
         chkKeep.CheckedChanged += (s, e) => { if (!loading) { if (chkKeep.Checked) EnableKeep(); else DisableKeep(); } };
         Controls.AddRange(new Control[] { btnBurn, btnRefresh, chkKeep });
 
-        var gbLog = new GroupBox { Text = "日志", Bounds = R(12, 640, 536, 146) };
+        var gbLog = new GroupBox { Text = "日志", Bounds = R(12, 660, 536, 146) };
         txtLog = new TextBox { Bounds = R(14, 20, 506, 114), Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BackColor = Color.White };
         gbLog.Controls.Add(txtLog);
         Controls.Add(gbLog);
@@ -1097,7 +1144,7 @@ public class MainForm : Form
             {
                 e.Cancel = true;
                 Hide();
-                if (tray != null) { try { tray.ShowBalloonTip(2000, "40HX Control Panel", "已最小化到托盘，风扇下限仍生效", ToolTipIcon.Info); } catch { } }
+                if (tray != null) { try { tray.ShowBalloonTip(2000, "40HX Control Panel", "已最小化到托盘，风扇设置仍生效", ToolTipIcon.Info); } catch { } }
                 return;
             }
             burner.Stop();
@@ -1105,6 +1152,11 @@ public class MainForm : Form
             if (tray != null) { try { tray.Visible = false; tray.Dispose(); } catch { } tray = null; }
             if (trayMenu != null) { try { trayMenu.Dispose(); } catch { } trayMenu = null; }
         };
+    }
+
+    bool ConfirmFanFixed(int pct)
+    {
+        return MessageBox.Show("高风险：固定转速不会随温度自动升速，温度升高时可能过热。\r\n\r\n确定将风扇固定为 " + pct + "% 吗？", "高风险：固定风扇转速", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes;
     }
 
     void ToggleBurn()
@@ -1169,12 +1221,15 @@ public class MainForm : Form
                 {
                     int fv = Math.Max(fanMin, Math.Min(fanMax, config.FanFloor));
                     numFan.Value = fv; trkFan.Value = fv;
+                    chkFanFixed.Checked = config.FanFixed;
                 }
+                else chkFanFixed.Checked = false;
                 chkKeep.Checked = true;
             }
             else
             {
                 chkGfxFixed.Checked = false;
+                chkFanFixed.Checked = false;
                 chkKeep.Checked = false;
             }
             loading = false;
@@ -1227,8 +1282,8 @@ public class MainForm : Form
         {
             try
             {
-                fanKeeper.Start(config.FanFloor);
-                Log("开机保持：风扇下限 " + config.FanFloor + "%");
+                fanKeeper.Start(config.FanFloor, config.FanFixed);
+                Log("开机保持：风扇" + (config.FanFixed ? "固定 " : "下限 ") + config.FanFloor + "%");
             }
             catch (Exception ex) { Log("开机保持风扇失败: " + ex.Message); }
         }
@@ -1266,23 +1321,33 @@ public class MainForm : Form
             int p = (int)numPower.Value;
             int c = (int)numGfx.Value;
             int f = (int)numFan.Value;
-            bool fanFloorOn = fanKeeper.IsRunning;
+            bool fanFixed = chkFanFixed.Checked;
+            bool fanOn = fanKeeper.IsRunning || fanFixed;
+            if (fanFixed && !ConfirmFanFixed(f))
+            {
+                loading = false;
+                loading = true;
+                chkKeep.Checked = false;
+                loading = false;
+                return;
+            }
             Core.SetPower(p);
             if (chkGfxFixed.Checked) Core.LockGpuClock(c); else Core.SetGpuClockFloor(c, maxGfx);
-            if (fanFloorOn) fanKeeper.Start(f);
+            if (fanOn) fanKeeper.Start(f, fanFixed);
             else Core.FanAuto();
             config.Keep = true;
             config.PowerLimit = p;
             config.CoreValue = c;
             config.CoreFixed = chkGfxFixed.Checked;
             config.CoreEnabled = true;
-            config.FanFloor = fanFloorOn ? f : -1;
+            config.FanFloor = fanOn ? f : -1;
+            config.FanFixed = fanOn && fanFixed;
             config.Save();
-            KeepTask.Create(Application.ExecutablePath, fanFloorOn);
-            if (fanFloorOn) EnsureTray();
+            KeepTask.Create(Application.ExecutablePath, fanOn);
+            if (fanOn) EnsureTray();
             else if (tray != null) { try { tray.Visible = false; } catch { } }
             loading = false;
-            Log("开机保持已启用：功耗墙 " + p + " W，核心" + (config.CoreFixed ? "固定 " : "下限 ") + c + " MHz，" + (fanFloorOn ? "风扇下限 " + f + "%（后台常驻）" : "风扇自动温控（登录时一次性应用，不常驻）"));
+            Log("开机保持已启用：功耗墙 " + p + " W，核心" + (config.CoreFixed ? "固定 " : "下限 ") + c + " MHz，" + (fanOn ? "风扇" + (fanFixed ? "固定 " : "下限 ") + f + "%（后台常驻）" : "风扇自动温控（登录时一次性应用，不常驻）"));
             RefreshStatus();
         }
         catch (Exception ex)

@@ -1,0 +1,51 @@
+40HX Control Panel — License / 授权说明
+
+Copyright (c) 2026 nie2100. All rights reserved / 保留所有权利.
+
+================================================================================
+English
+================================================================================
+
+This license covers the original parts of this repository: the 40HX Control Panel
+source code, build script, documentation and screenshots (Copyright (c) 2026
+nie2100).
+
+Permission:
+  You may use, back up and modify this software on your own NVIDIA GPU for
+  personal use.
+
+Restrictions:
+  Without the author's prior written permission, you may not redistribute,
+  repackage, rename for sale, resell, or include this software in a product,
+  service, or paid tutorial. You may not remove or replace this file or the
+  copyright notices in the source files.
+
+Reference material:
+  The V19 12-byte memory-clock patch layout (offsets, bytes, hashes) was
+  referenced from the public information of Sbaoor-fly/40HX_Display_unlock.
+  The core clock floor / 900 MHz workaround was referenced from the public
+  information of S1CCHEN/40HX-Unlock-Tool. No source files from those projects
+  are included; those projects have no license file, and their copyrights
+  remain with their respective authors. This project is an independent C#
+  implementation.
+
+================================================================================
+简体中文
+================================================================================
+
+本授权适用于本仓库的原创部分：40HX Control Panel 源码、构建脚本、文档与截图
+（Copyright (c) 2026 nie2100）。
+
+允许：
+  在你自有的 NVIDIA 显卡上使用、备份、修改本软件（自用）。
+
+禁止（未经作者书面许可）：
+  再分发、二次打包、改名销售、转卖，或作为商品、服务、付费教程的一部分对外提供；
+  也禁止删除或替换本文件以及源文件里的版权声明。
+
+参考说明：
+  V19 显存恒频 12 字节补丁的偏移/字节/哈希参考自
+  Sbaoor-fly/40HX_Display_unlock 的公开资料；核心频率下限 900 MHz 参考自
+  S1CCHEN/40HX-Unlock-Tool 的公开资料。本仓库不包含这两个项目的源文件，
+  这两个项目没有 LICENSE 文件，其版权归各自作者；本项目的 V19 实现为独立的
+  C# 实现。

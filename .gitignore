@@ -1,0 +1,16 @@
+# Runtime files created next to the exe
+40hx.log
+40hx-panel.ini
+*.log
+
+# Local test/backup data: never commit VBIOS dumps or test outputs
+*.bin
+*.test.txt
+selftest.txt
+fanfloor-selftest.txt
+v19*.txt
+
+# IDE/build intermediates
+.vs/
+bin/
+obj/

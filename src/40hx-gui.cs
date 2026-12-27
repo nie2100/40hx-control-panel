@@ -1083,9 +1083,9 @@ public class MainForm : Form
         gbClock.Controls.AddRange(new Control[] { trkGfx, numGfx, btnGfx, btnGfxReset, chkGfxFixed, lblGfxHint });
         Controls.Add(gbClock);
 
-        var gbStripe = new GroupBox { Text = "显存恒频 7001（V19 补丁）", Bounds = R(12, 512, 536, 102) };
+        var gbStripe = new GroupBox { Text = "显存恒频 7001 MHz（V19 补丁）", Bounds = R(12, 512, 536, 102) };
         lblStripe = AddLabel(gbStripe, 14, 22, 500);
-        var btnStripeApply = new Button { Text = "应用 7001", Bounds = R(14, 48, 140, 28) };
+        var btnStripeApply = new Button { Text = "应用 7001 MHz", Bounds = R(14, 48, 140, 28) };
         btnStripeApply.Click += (s, e) => Run(() =>
         {
             if (MessageBox.Show("切换 DEVID、运行一键解锁或升级驱动前，必须先点『撤销补丁』并重启。\r\n\r\n确定现在应用 V19 显存恒频补丁？", "确认应用 V19", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;

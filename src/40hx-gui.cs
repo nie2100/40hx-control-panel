@@ -935,9 +935,9 @@ public static class KeepTask
 public static class DisplayDiag
 {
     public const string Notes =
-        "· 看表顺序：解锁/输出/连接 → 协议/显示器/EDID → 分辨率/刷新率/像素时钟/色彩/扫描 → DP 链路/握手。EDID=显示器身份信息；SCDC=HDMI 加扰；DPCD=DP 链路训练；AUX=DP 辅助通道。\r\n" +
+        "· 看表顺序：解锁/输出/连接 → 协议/显示器/EDID → 分辨率/刷新率/像素时钟/色彩/扫描 → DP 链路/AUX/握手。EDID=显示器身份信息；SCDC=HDMI 加扰；DPCD=DP 链路训练；AUX=DP 辅助通道。\r\n" +
         "· J5 物理是 DVI 座，但解锁后实际输出 HDMI 信号；纯 DVI 显示器请用 HDMI 转接，或改接 J1（DP，主动转换）。\r\n" +
-        "· “握手”行显示 SCDC 或 DPCD 状态（正常如“已训练”；异常如“未接 DP/接口不可用/AUX超时或失败/训练未完成”）；EDID 行才显示“未读”；Windows 是否识别见“连接”行。\r\n" +
+        "· “握手”行显示 SCDC 或 DPCD 状态；AUX 辅助通道行显示正常/超时/失败/不可用；异常时握手行会显示“未接 DP/接口不可用/AUX超时或失败/训练未完成”；EDID 行才显示“未读”；Windows 是否识别见“连接”行。\r\n" +
         "· “连接”行以 Windows 识别/活动输出为准；底部“原始位”的 allOut（全部输出位）/conn（连接位）/active（活动输出位）仅作参考，HDMI 正常出图时 conn 也可能为 0。\r\n" +
         "· 纯色/无图：先看“输出”和“扫描”行；若“扫描”正常，说明显卡在输出，重点查线材、转接头、输入源和“色彩”。";
 
@@ -1344,6 +1344,7 @@ public static class DisplayDiag
         public string J1Monitor = "—", J5Monitor = "—";
         public string J1Edid = "—", J5Edid = "—";
         public string J1DpLink = "—", J5DpLink = "—";
+        public string J1Aux = "—", J5Aux = "—";
         public string J1Handshake = "—", J5Handshake = "—";
         public string J1PathResolution = "—", J5PathResolution = "—";
         public string J1PathRefresh = "—", J5PathRefresh = "—";
@@ -2288,6 +2289,12 @@ public static class DisplayDiag
             else dpcdShort = "—";
             s.J1Handshake = j1HdmiMode ? ("SCDC " + j1ScdcText) : ("DPCD " + dpcdShort);
             s.J5Handshake = s.J5Active ? ("SCDC " + j5ScdcText) : "—";
+            if (j1HdmiMode) s.J1Aux = "—";
+            else if (dpAuxTimeout) s.J1Aux = "超时";
+            else if (dpAuxError) s.J1Aux = "失败";
+            else if (dpcdText == "接口不可用") s.J1Aux = "不可用";
+            else if (dpPresent) s.J1Aux = "正常";
+            else s.J1Aux = "—";
         }
 
         if (nvOk)
@@ -2418,6 +2425,7 @@ public static class DisplayDiag
         r.AppendLine("J5: " + s.J5Status + " | 连接=" + j5Conn);
         r.AppendLine("  " + s.J5Detail.Replace("\r\n", " | "));
         r.AppendLine("握手: J1 EDID=" + j1EdidStatus + " " + s.J1Handshake + " | J5 EDID=" + j5EdidStatus + " " + s.J5Handshake);
+        r.AppendLine("AUX: J1=" + s.J1Aux + " | J5=" + s.J5Aux);
         if (s.ScdcRaw.Length > 0) r.AppendLine("SCDC: " + s.ScdcRaw.Replace("\r\n", " | "));
         if (s.DpRaw.Length > 0) r.AppendLine("DP: " + s.DpRaw.Replace("\r\n", " | "));
         if (s.DpcdRaw.Length > 0) r.AppendLine("DPCD: " + s.DpcdRaw);
@@ -2768,6 +2776,7 @@ public class MainForm : Form
         AddDisplayRow("色彩");
         AddDisplayRow("扫描");
         AddDisplayRow("DP 链路");
+        AddDisplayRow("AUX 辅助通道");
         AddDisplayRow("握手");
         gbTable.Controls.Add(lvDisplay);
         lblDisplayRaw = new Label { Bounds = R(14, 308, 506, 20), AutoSize = false, Text = "..." };
@@ -2884,11 +2893,11 @@ public class MainForm : Form
                      s.J1Unlocked + "|" + s.J1Active + "|" + s.J1ConnText + "|" + s.J1Protocol + "|" +
                      s.J1Monitor + "|" + s.J1Edid + "|" + s.J1PathResolution + "|" + s.J1PathRefresh + "|" +
                      s.J1PathPixelClock + "|" + s.J1PathColor + "|" + s.J1PathScan + "|" +
-                     s.J1DpLink + "|" + s.J1Handshake + "|" +
+                     s.J1DpLink + "|" + s.J1Aux + "|" + s.J1Handshake + "|" +
                      s.J5Unlocked + "|" + s.J5Active + "|" + s.J5ConnText + "|" + s.J5Protocol + "|" +
                      s.J5Monitor + "|" + s.J5Edid + "|" + s.J5PathResolution + "|" + s.J5PathRefresh + "|" +
                      s.J5PathPixelClock + "|" + s.J5PathColor + "|" + s.J5PathScan + "|" +
-                     s.J5DpLink + "|" + s.J5Handshake + "|" +
+                     s.J5DpLink + "|" + s.J5Aux + "|" + s.J5Handshake + "|" +
                      s.PathsText + "|" + s.Verdict + "|" + s.Severity + "|" + rawBits;
         bool changed = key != lastDisplayEventKey;
         if (!changed)
@@ -2946,10 +2955,14 @@ public class MainForm : Form
             SetDisplayCell(10, 2, s.J5PathScan);
             SetDisplayCell(11, 1, s.J1DpLink);
             SetDisplayCell(11, 2, s.J5DpLink);
-            SetDisplayCell(12, 1, s.J1Handshake);
-            SetDisplayCell(12, 2, s.J5Handshake);
-            SetDisplayCellColor(12, 1, HandshakeColor(s.J1Handshake));
-            SetDisplayCellColor(12, 2, HandshakeColor(s.J5Handshake));
+            SetDisplayCell(12, 1, s.J1Aux);
+            SetDisplayCell(12, 2, s.J5Aux);
+            SetDisplayCellColor(12, 1, AuxColor(s.J1Aux));
+            SetDisplayCellColor(12, 2, AuxColor(s.J5Aux));
+            SetDisplayCell(13, 1, s.J1Handshake);
+            SetDisplayCell(13, 2, s.J5Handshake);
+            SetDisplayCellColor(13, 1, HandshakeColor(s.J1Handshake));
+            SetDisplayCellColor(13, 2, HandshakeColor(s.J5Handshake));
             lblDisplayHint.Text = DisplayHintText;
         }
         finally
@@ -2973,11 +2986,11 @@ public class MainForm : Form
             AppendLogPortFull(entry, "J1（DP，位 0x400）",
                 LogBool(s.NvOk, s.J1Unlocked), LogBool(s.NvOk, s.J1Active),
                 s.J1ConnText, s.J1Protocol, s.J1Monitor, s.J1Edid,
-                "DP 链路", s.J1DpLink, s.J1Handshake);
+                "DP 链路", s.J1DpLink, s.J1Aux, s.J1Handshake);
             AppendLogPortFull(entry, "J5（DVI/HDMI，位 0x100）",
                 LogBool(s.NvOk, s.J5Unlocked), LogBool(s.NvOk, s.J5Active),
                 s.J5ConnText, s.J5Protocol, s.J5Monitor, s.J5Edid,
-                "", s.J5DpLink, s.J5Handshake);
+                "", s.J5DpLink, s.J5Aux, s.J5Handshake);
             AppendLogPathsFull(entry, s.PathsText);
             entry.Append(rawBits).Append("\r\n\r\n");
             if (s.Severity > 0) AppendLogVerdict(entry, s.Verdict);
@@ -3032,7 +3045,7 @@ public class MainForm : Form
     }
 
     static void AppendLogPortFull(StringBuilder entry, string title, string unlock, string output,
-        string conn, string protocol, string monitor, string edid, string linkLabel, string link, string handshake)
+        string conn, string protocol, string monitor, string edid, string linkLabel, string link, string aux, string handshake)
     {
         entry.Append(title).Append("\r\n");
         entry.Append("  解锁: ").Append(unlock).Append("\r\n");
@@ -3043,6 +3056,7 @@ public class MainForm : Form
         if (edid != "—") entry.Append("  EDID: ").Append(edid).Append("\r\n");
         if (!string.IsNullOrEmpty(linkLabel) && link != "—")
             entry.Append("  ").Append(linkLabel).Append(": ").Append(link).Append("\r\n");
+        if (aux != "—") entry.Append("  AUX: ").Append(aux).Append("\r\n");
         if (handshake != "—") entry.Append("  握手: ").Append(handshake).Append("\r\n");
         entry.Append("\r\n");
     }
@@ -3057,6 +3071,7 @@ public class MainForm : Form
         AppendLogChange(b, "显示器", j1 ? before.J1Monitor : before.J5Monitor, j1 ? after.J1Monitor : after.J5Monitor);
         AppendLogChange(b, "EDID", j1 ? before.J1Edid : before.J5Edid, j1 ? after.J1Edid : after.J5Edid);
         AppendLogChange(b, "DP 链路", j1 ? before.J1DpLink : before.J5DpLink, j1 ? after.J1DpLink : after.J5DpLink);
+        AppendLogChange(b, "AUX", j1 ? before.J1Aux : before.J5Aux, j1 ? after.J1Aux : after.J5Aux);
         AppendLogChange(b, "握手", j1 ? before.J1Handshake : before.J5Handshake, j1 ? after.J1Handshake : after.J5Handshake);
         if (b.Length > 0)
             entry.Append(title).Append("\r\n").Append(b).Append("\r\n");
@@ -3130,6 +3145,14 @@ public class MainForm : Form
         SetDisplayCell(row, col, text);
         Color color = text == "已读" ? Color.FromArgb(0, 176, 0) : (text == "未读" ? Color.DarkOrange : SystemColors.ControlText);
         SetDisplayCellColor(row, col, color);
+    }
+
+    Color AuxColor(string text)
+    {
+        if (text == "正常") return Color.FromArgb(0, 176, 0);
+        if (text == "超时" || text == "失败") return Color.DarkRed;
+        if (text == "不可用") return Color.DarkOrange;
+        return SystemColors.ControlText;
     }
 
     Color HandshakeColor(string text)

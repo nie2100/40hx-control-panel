@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -931,6 +932,1505 @@ public static class KeepTask
     }
 }
 
+public static class DisplayDiag
+{
+    public const string Notes =
+        "· 看表顺序：解锁/输出/连接 → 协议/显示器/EDID → 分辨率/刷新率/像素时钟/色彩/扫描 → DP 链路/握手。EDID=显示器身份信息；SCDC=HDMI 加扰；DPCD=DP 链路训练；AUX=DP 辅助通道。\r\n" +
+        "· J5 物理是 DVI 座，但解锁后实际输出 HDMI 信号；纯 DVI 显示器请用 HDMI 转接，或改接 J1（DP，主动转换）。\r\n" +
+        "· “握手”行显示 SCDC 或 DPCD 状态（正常如“已训练”；异常如“未接 DP/接口不可用/AUX超时或失败/训练未完成”）；EDID 行才显示“未读”；Windows 是否识别见“连接”行。\r\n" +
+        "· “连接”行以 Windows 识别/活动输出为准；底部“原始位”的 allOut（全部输出位）/conn（连接位）/active（活动输出位）仅作参考，HDMI 正常出图时 conn 也可能为 0。\r\n" +
+        "· 纯色/无图：先看“输出”和“扫描”行；若“扫描”正常，说明显卡在输出，重点查线材、转接头、输入源和“色彩”。";
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Luid
+    {
+        public uint LowPart;
+        public int HighPart;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Rational
+    {
+        public uint Numerator;
+        public uint Denominator;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PathSourceInfo
+    {
+        public Luid AdapterId;
+        public uint Id;
+        public uint ModeInfoIdx;
+        public uint StatusFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PathTargetInfo
+    {
+        public Luid AdapterId;
+        public uint Id;
+        public uint ModeInfoIdx;
+        public uint OutputTechnology;
+        public uint Rotation;
+        public uint Scaling;
+        public Rational RefreshRate;
+        public uint ScanLineOrdering;
+        public int TargetAvailable;
+        public uint StatusFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PathInfo
+    {
+        public PathSourceInfo SourceInfo;
+        public PathTargetInfo TargetInfo;
+        public uint Flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct ModeInfo
+    {
+        public uint InfoType;
+        public uint Id;
+        public Luid AdapterId;
+        public uint U0, U1, U2, U3, U4, U5, U6, U7, U8, U9, U10, U11;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct DeviceInfoHeader
+    {
+        public uint Type;
+        public uint Size;
+        public Luid AdapterId;
+        public uint Id;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct TargetDeviceName
+    {
+        public DeviceInfoHeader Header;
+        public uint Flags;
+        public uint OutputTechnology;
+        public ushort EdidManufactureId;
+        public ushort EdidProductCodeId;
+        public uint ConnectorInstance;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)]
+        public string MonitorFriendlyDeviceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string MonitorDevicePath;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct AdvancedColorInfo
+    {
+        public DeviceInfoHeader Header;
+        public uint Value;
+        public uint ColorEncoding;
+        public uint BitsPerColorComponent;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct NvI2cInfo
+    {
+        public uint Version;
+        public uint DisplayMask;
+        public byte IsDdcPort;
+        public byte I2cDevAddress;
+        public IntPtr I2cRegAddress;
+        public uint RegAddrSize;
+        public IntPtr Data;
+        public uint CbSize;
+        public uint I2cSpeed;
+        public uint I2cSpeedKhz;
+        public byte PortId;
+        public uint IsPortIdSet;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct NvGpuDisplayIds
+    {
+        public uint Version;
+        public uint ConnectorType;
+        public uint DisplayId;
+        public uint Flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct OpenAdapter
+    {
+        public Luid AdapterLuid;
+        public uint Adapter;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct GetScanLine
+    {
+        public uint Adapter;
+        public uint VidPnSourceId;
+        public uint InVerticalBlank;
+        public uint ScanLine;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct CloseAdapter
+    {
+        public uint Adapter;
+    }
+
+    [DllImport("user32.dll")]
+    static extern int GetDisplayConfigBufferSizes(uint flags, out uint pathCount, out uint modeCount);
+
+    [DllImport("user32.dll")]
+    static extern int QueryDisplayConfig(uint flags, ref uint pathCount, [In, Out] PathInfo[] paths,
+        ref uint modeCount, [In, Out] ModeInfo[] modes, IntPtr currentTopologyId);
+
+    [DllImport("user32.dll", EntryPoint = "DisplayConfigGetDeviceInfo")]
+    static extern int DisplayConfigGetDeviceInfoName(ref TargetDeviceName info);
+
+    [DllImport("user32.dll", EntryPoint = "DisplayConfigGetDeviceInfo")]
+    static extern int DisplayConfigGetDeviceInfoColor(ref AdvancedColorInfo info);
+
+    [DllImport("gdi32.dll")]
+    static extern int D3DKMTOpenAdapterFromLuid(ref OpenAdapter adapter);
+
+    [DllImport("gdi32.dll")]
+    static extern int D3DKMTGetScanLine(ref GetScanLine scanLine);
+
+    [DllImport("gdi32.dll")]
+    static extern int D3DKMTCloseAdapter(ref CloseAdapter adapter);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi)]
+    static extern IntPtr LoadLibrary(string fileName);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi)]
+    static extern IntPtr GetProcAddress(IntPtr module, string procName);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate IntPtr QueryInterfaceFn(uint id);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate int NvInitFn();
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate int NvEnumPhysicalGpusFn(IntPtr gpuHandles, out uint count);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate int NvGetOutputsFn(IntPtr gpu, out uint mask);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate int NvGetLogicalGpuFn(IntPtr physical, out IntPtr logical);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate int NvGetLogicalGpuInfoFn(IntPtr logical, IntPtr data);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate int NvEnumDisplayHandleFn(uint index, out IntPtr handle);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate int NvGetAssociatedOutputIdFn(IntPtr handle, out uint outputId);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate int NvGetDisplayPortInfoFn(IntPtr display, uint outputId, IntPtr info);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate int NvI2cReadFn(IntPtr gpu, ref NvI2cInfo info);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate int NvGetDisplayIdsFn(IntPtr gpu, IntPtr displayIds, ref uint count, uint flags);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate int NvDpAuxChannelControlFn(uint displayId, IntPtr request, uint requestSize);
+
+    static class Nv
+    {
+        static readonly object Gate = new object();
+        static bool loaded;
+        static string loadError = "";
+        static NvInitFn init;
+        static NvEnumPhysicalGpusFn enumPhysical;
+        static NvGetOutputsFn getAll;
+        static NvGetOutputsFn getConnected;
+        static NvGetOutputsFn getActive;
+        static NvGetLogicalGpuFn getLogical;
+        static NvGetLogicalGpuInfoFn getLogicalInfo;
+        static NvEnumDisplayHandleFn enumDisplay;
+        static NvGetAssociatedOutputIdFn getAssociatedOutput;
+        static NvGetDisplayPortInfoFn getDpInfo;
+        static NvI2cReadFn i2cRead;
+        static NvGetDisplayIdsFn getDisplayIds;
+        static NvDpAuxChannelControlFn dpAuxControl;
+
+        static Delegate Resolve(QueryInterfaceFn qi, uint id, Type type)
+        {
+            IntPtr ptr = qi(id);
+            if (ptr == IntPtr.Zero) return null;
+            return Marshal.GetDelegateForFunctionPointer(ptr, type);
+        }
+
+        public static bool Ensure(out string error)
+        {
+            lock (Gate)
+            {
+                if (!loaded)
+                {
+                    string dll = IntPtr.Size == 8 ? "nvapi64.dll" : "nvapi.dll";
+                    IntPtr module = LoadLibrary(dll);
+                    if (module == IntPtr.Zero)
+                    {
+                        loadError = "无法加载 " + dll;
+                        error = loadError;
+                        return false;
+                    }
+                    IntPtr qiPtr = GetProcAddress(module, "nvapi_QueryInterface");
+                    if (qiPtr == IntPtr.Zero)
+                    {
+                        loadError = "找不到 nvapi_QueryInterface";
+                        error = loadError;
+                        return false;
+                    }
+                    QueryInterfaceFn qi = (QueryInterfaceFn)Marshal.GetDelegateForFunctionPointer(qiPtr, typeof(QueryInterfaceFn));
+                    init = (NvInitFn)Resolve(qi, 0x0150E828, typeof(NvInitFn));
+                    enumPhysical = (NvEnumPhysicalGpusFn)Resolve(qi, 0xE5AC921F, typeof(NvEnumPhysicalGpusFn));
+                    getAll = (NvGetOutputsFn)Resolve(qi, 0x7D554F8E, typeof(NvGetOutputsFn));
+                    getConnected = (NvGetOutputsFn)Resolve(qi, 0x1730BFC9, typeof(NvGetOutputsFn));
+                    getActive = (NvGetOutputsFn)Resolve(qi, 0xE3E89B6F, typeof(NvGetOutputsFn));
+                    getLogical = (NvGetLogicalGpuFn)Resolve(qi, 0xADD604D1, typeof(NvGetLogicalGpuFn));
+                    getLogicalInfo = (NvGetLogicalGpuInfoFn)Resolve(qi, 0x842B066E, typeof(NvGetLogicalGpuInfoFn));
+                    enumDisplay = (NvEnumDisplayHandleFn)Resolve(qi, 0x9ABDD40D, typeof(NvEnumDisplayHandleFn));
+                    getAssociatedOutput = (NvGetAssociatedOutputIdFn)Resolve(qi, 0xD995937E, typeof(NvGetAssociatedOutputIdFn));
+                    getDpInfo = (NvGetDisplayPortInfoFn)Resolve(qi, 0xC64FF367, typeof(NvGetDisplayPortInfoFn));
+                    i2cRead = (NvI2cReadFn)Resolve(qi, 0x2FDE12C5, typeof(NvI2cReadFn));
+                    getDisplayIds = (NvGetDisplayIdsFn)Resolve(qi, 0x0078DBA2, typeof(NvGetDisplayIdsFn));
+                    dpAuxControl = (NvDpAuxChannelControlFn)Resolve(qi, 0x8EB56969, typeof(NvDpAuxChannelControlFn));
+                    if (init == null || enumPhysical == null || getAll == null || getConnected == null || getActive == null)
+                    {
+                        loadError = "当前驱动缺少必要的显卡接口";
+                        error = loadError;
+                        return false;
+                    }
+                    loaded = true;
+                    loadError = "";
+                }
+                error = loadError;
+                return loaded;
+            }
+        }
+
+        public static int Init()
+        {
+            return init == null ? -1 : init();
+        }
+
+        public static int EnumPhysical(IntPtr gpuHandles, out uint count)
+        {
+            count = 0;
+            return enumPhysical == null ? -1 : enumPhysical(gpuHandles, out count);
+        }
+
+        public static int GetAll(IntPtr gpu, out uint mask)
+        {
+            mask = 0;
+            return getAll == null ? -1 : getAll(gpu, out mask);
+        }
+
+        public static int GetConnected(IntPtr gpu, out uint mask)
+        {
+            mask = 0;
+            return getConnected == null ? -1 : getConnected(gpu, out mask);
+        }
+
+        public static int GetActive(IntPtr gpu, out uint mask)
+        {
+            mask = 0;
+            return getActive == null ? -1 : getActive(gpu, out mask);
+        }
+
+        public static bool HasLuid
+        {
+            get { return getLogical != null && getLogicalInfo != null; }
+        }
+
+        public static int GetLogical(IntPtr physical, out IntPtr logical)
+        {
+            logical = IntPtr.Zero;
+            return getLogical == null ? -1 : getLogical(physical, out logical);
+        }
+
+        public static int GetLogicalInfo(IntPtr logical, IntPtr data)
+        {
+            return getLogicalInfo == null ? -1 : getLogicalInfo(logical, data);
+        }
+
+        public static bool HasDisplayHandles
+        {
+            get { return enumDisplay != null && getAssociatedOutput != null; }
+        }
+
+        public static int EnumDisplay(uint index, out IntPtr handle)
+        {
+            handle = IntPtr.Zero;
+            return enumDisplay == null ? -1 : enumDisplay(index, out handle);
+        }
+
+        public static int GetAssociatedOutput(IntPtr handle, out uint outputId)
+        {
+            outputId = 0;
+            return getAssociatedOutput == null ? -1 : getAssociatedOutput(handle, out outputId);
+        }
+
+        public static bool HasDpInfo
+        {
+            get { return getDpInfo != null; }
+        }
+
+        public static int GetDpInfo(IntPtr display, uint outputId, IntPtr info)
+        {
+            return getDpInfo == null ? -1 : getDpInfo(display, outputId, info);
+        }
+
+        public static bool HasI2c
+        {
+            get { return i2cRead != null; }
+        }
+
+        public static int I2cRead(IntPtr gpu, ref NvI2cInfo info)
+        {
+            return i2cRead == null ? -1 : i2cRead(gpu, ref info);
+        }
+
+        public static bool HasDpAux
+        {
+            get { return getDisplayIds != null && dpAuxControl != null; }
+        }
+
+        public static int GetConnectedDisplayIds(IntPtr gpu, IntPtr displayIds, ref uint count, uint flags)
+        {
+            return getDisplayIds == null ? -1 : getDisplayIds(gpu, displayIds, ref count, flags);
+        }
+
+        public static int DpAuxChannelControl(uint displayId, IntPtr request, uint requestSize)
+        {
+            return dpAuxControl == null ? -1 : dpAuxControl(displayId, request, requestSize);
+        }
+    }
+
+    sealed class PathView
+    {
+        public string Monitor = "";
+        public string Protocol = "";
+        public string Color = "";
+        public string ScanText = "";
+        public bool ScanOk;
+        public bool ScanKnown;
+        public bool HasMode;
+        public bool EdidValid;
+        public uint Tech;
+        public int Width;
+        public int Height;
+        public double RefreshHz;
+        public double PixelClockMHz;
+        public Luid AdapterId;
+    }
+
+    public sealed class Snapshot
+    {
+        public bool NvOk;
+        public string NvError = "";
+        public bool J1Unlocked, J5Unlocked, J1Active, J5Active, J1Connected, J5Connected;
+        public string J1Status = "", J5Status = "";
+        public string J1Detail = "", J5Detail = "";
+        public string J1ConnText = "", J5ConnText = "";
+        public string J1Protocol = "—", J5Protocol = "—";
+        public string J1Monitor = "—", J5Monitor = "—";
+        public string J1Edid = "—", J5Edid = "—";
+        public string J1DpLink = "—", J5DpLink = "—";
+        public string J1Handshake = "—", J5Handshake = "—";
+        public string J1PathResolution = "—", J5PathResolution = "—";
+        public string J1PathRefresh = "—", J5PathRefresh = "—";
+        public string J1PathPixelClock = "—", J5PathPixelClock = "—";
+        public string J1PathColor = "—", J5PathColor = "—";
+        public string J1PathScan = "—", J5PathScan = "—";
+        public string RawLine = "";
+        public string PathsText = "";
+        public string Verdict = "";
+        public string ReportText = "";
+        public string ScdcRaw = "";
+        public string DpRaw = "";
+        public string DpcdRaw = "";
+        public int Severity;
+    }
+
+    static string Hex(uint v)
+    {
+        return "0x" + v.ToString("x");
+    }
+
+    static string HexBytes(byte[] data)
+    {
+        if (data == null) return "";
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < data.Length; i++)
+        {
+            if (i > 0) b.Append(' ');
+            b.Append(data[i].ToString("x2"));
+        }
+        return b.ToString();
+    }
+
+    static string YesNo(bool v)
+    {
+        return v ? "是" : "否";
+    }
+
+    static bool SameLuid(Luid a, Luid b)
+    {
+        return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+    }
+
+    static string Inv(double v, string format)
+    {
+        return v.ToString(format, System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    static string TechName(uint tech)
+    {
+        switch (tech)
+        {
+            case 0: return "VGA";
+            case 1: return "S-Video";
+            case 2: return "Composite";
+            case 3: return "Component";
+            case 4: return "DVI";
+            case 5: return "HDMI";
+            case 6: return "LVDS";
+            case 8: return "D_JPN";
+            case 9: return "SDI";
+            case 10: return "DisplayPort";
+            case 11: return "DisplayPort(内嵌)";
+            case 12: return "UDI";
+            case 14: return "SDTV";
+            case 15: return "Miracast";
+            case 16: return "Indirect Wired";
+            case 0x80000000: return "Internal";
+            default: return "Unknown(" + tech + ")";
+        }
+    }
+
+    static bool IsDpTech(uint tech)
+    {
+        return tech == 10 || tech == 11;
+    }
+
+    static string ColorEncodingName(uint value)
+    {
+        switch (value)
+        {
+            case 0: return "RGB";
+            case 1: return "YCbCr 4:4:4";
+            case 2: return "YCbCr 4:2:2";
+            case 3: return "YCbCr 4:2:0";
+            default: return "色彩格式 " + value;
+        }
+    }
+
+    static string LinkRateName(int value)
+    {
+        switch (value)
+        {
+            case 6: return "1.62 Gbps";
+            case 10: return "2.70 Gbps";
+            case 20: return "5.40 Gbps";
+            case 30: return "8.10 Gbps";
+            default: return value + "(" + value.ToString("x") + ")";
+        }
+    }
+
+    static string DpColorFormatName(uint value)
+    {
+        switch (value)
+        {
+            case 0: return "RGB";
+            case 1: return "YCbCr 4:2:2";
+            case 2: return "YCbCr 4:4:4";
+            case 3: return "YCbCr 4:2:0";
+            default: return "色彩格式 " + value;
+        }
+    }
+
+    static string DpBpcText(int value)
+    {
+        switch (value)
+        {
+            case 1: return "6bit";
+            case 2: return "8bit";
+            case 3: return "10bit";
+            case 4: return "12bit";
+            case 5: return "16bit";
+            default: return "bpc=" + value;
+        }
+    }
+
+    static int QueryPaths(uint flags, out PathInfo[] paths, out ModeInfo[] modes)
+    {
+        paths = null;
+        modes = null;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            uint pathCount = 0;
+            uint modeCount = 0;
+            int rc = GetDisplayConfigBufferSizes(flags, out pathCount, out modeCount);
+            if (rc != 0) return rc;
+            PathInfo[] p = new PathInfo[Math.Max((int)pathCount, 1)];
+            ModeInfo[] m = new ModeInfo[Math.Max((int)modeCount, 1)];
+            rc = QueryDisplayConfig(flags, ref pathCount, p, ref modeCount, m, IntPtr.Zero);
+            if (rc == 0)
+            {
+                paths = new PathInfo[(int)pathCount];
+                modes = new ModeInfo[(int)modeCount];
+                if (pathCount > 0) Array.Copy(p, paths, (int)pathCount);
+                if (modeCount > 0) Array.Copy(m, modes, (int)modeCount);
+                return 0;
+            }
+            if (rc != 122) return rc;
+        }
+        return 122;
+    }
+
+    static void ReadScanLine(PathInfo p, PathView v)
+    {
+        OpenAdapter oa = new OpenAdapter();
+        oa.AdapterLuid = p.SourceInfo.AdapterId;
+        int rc = D3DKMTOpenAdapterFromLuid(ref oa);
+        if (rc != 0)
+        {
+            v.ScanText = "读取失败";
+            v.ScanKnown = false;
+            v.ScanOk = false;
+            return;
+        }
+        try
+        {
+            HashSet<uint> lines = new HashSet<uint>();
+            bool vblank = false;
+            bool any = false;
+            for (int i = 0; i < 8; i++)
+            {
+                GetScanLine gs = new GetScanLine();
+                gs.Adapter = oa.Adapter;
+                gs.VidPnSourceId = p.SourceInfo.Id;
+                int r = D3DKMTGetScanLine(ref gs);
+                if (r == 0)
+                {
+                    any = true;
+                    if (gs.InVerticalBlank != 0) vblank = true;
+                    else lines.Add(gs.ScanLine);
+                }
+                if (i < 7) Thread.Sleep(10);
+            }
+            if (!any)
+            {
+                v.ScanText = "读取失败";
+                v.ScanKnown = false;
+                v.ScanOk = false;
+            }
+            else if (vblank || lines.Count >= 2)
+            {
+                v.ScanText = "正常";
+                v.ScanKnown = true;
+                v.ScanOk = true;
+            }
+            else
+            {
+                v.ScanText = "未变化";
+                v.ScanKnown = true;
+                v.ScanOk = false;
+            }
+        }
+        finally
+        {
+            CloseAdapter ca = new CloseAdapter();
+            ca.Adapter = oa.Adapter;
+            D3DKMTCloseAdapter(ref ca);
+        }
+    }
+
+    static PathView ReadPath(PathInfo p, ModeInfo[] modes)
+    {
+        PathView v = new PathView();
+        v.AdapterId = p.SourceInfo.AdapterId;
+        v.Tech = p.TargetInfo.OutputTechnology;
+        v.Protocol = TechName(v.Tech);
+
+        TargetDeviceName tn = new TargetDeviceName();
+        tn.Header.Type = 2;
+        tn.Header.Size = (uint)Marshal.SizeOf(typeof(TargetDeviceName));
+        tn.Header.AdapterId = p.TargetInfo.AdapterId;
+        tn.Header.Id = p.TargetInfo.Id;
+        if (DisplayConfigGetDeviceInfoName(ref tn) == 0)
+        {
+            if (tn.MonitorFriendlyDeviceName != null) v.Monitor = tn.MonitorFriendlyDeviceName;
+            v.EdidValid = (tn.Flags & 4) != 0;
+        }
+
+        if (modes != null && p.TargetInfo.ModeInfoIdx < modes.Length)
+        {
+            ModeInfo m = modes[p.TargetInfo.ModeInfoIdx];
+            if (m.InfoType == 2)
+            {
+                ulong pixelRate = ((ulong)m.U1 << 32) | m.U0;
+                v.PixelClockMHz = pixelRate / 1000000.0;
+                v.RefreshHz = m.U5 > 0 ? (double)m.U4 / m.U5 : 0;
+                v.Width = (int)m.U6;
+                v.Height = (int)m.U7;
+                v.HasMode = true;
+            }
+        }
+
+        AdvancedColorInfo ac = new AdvancedColorInfo();
+        ac.Header.Type = 9;
+        ac.Header.Size = (uint)Marshal.SizeOf(typeof(AdvancedColorInfo));
+        ac.Header.AdapterId = p.TargetInfo.AdapterId;
+        ac.Header.Id = p.TargetInfo.Id;
+        if (DisplayConfigGetDeviceInfoColor(ref ac) == 0)
+            v.Color = ColorEncodingName(ac.ColorEncoding) + " " + ac.BitsPerColorComponent + "bit";
+        else
+            v.Color = "颜色信息读取失败";
+
+        ReadScanLine(p, v);
+        return v;
+    }
+
+    static PathView FirstByTech(List<PathView> views, uint tech, PathView skip)
+    {
+        for (int i = 0; i < views.Count; i++)
+        {
+            if (views[i] == skip) continue;
+            if (views[i].Tech == tech) return views[i];
+        }
+        return null;
+    }
+
+    static PathView FirstAny(List<PathView> views, PathView skip)
+    {
+        for (int i = 0; i < views.Count; i++)
+        {
+            if (views[i] != skip) return views[i];
+        }
+        return null;
+    }
+
+    static string ShortProtocol(PathView v)
+    {
+        if (v.Tech == 5) return "HDMI";
+        if (IsDpTech(v.Tech)) return "DP";
+        return v.Protocol;
+    }
+
+    static string PortShortLabel(PathView v, PathView j1Path, PathView j5Path)
+    {
+        string port = v == j1Path ? "J1" : (v == j5Path ? "J5" : "其他");
+        return port + "（" + ShortProtocol(v) + "）";
+    }
+
+    static List<PathView> OrderedPaths(List<PathView> views, PathView j1Path, PathView j5Path)
+    {
+        List<PathView> ordered = new List<PathView>();
+        if (j1Path != null) ordered.Add(j1Path);
+        if (j5Path != null && j5Path != j1Path) ordered.Add(j5Path);
+        for (int i = 0; i < views.Count; i++)
+            if (!ordered.Contains(views[i])) ordered.Add(views[i]);
+        return ordered;
+    }
+
+    static string PathResolutionText(PathView v)
+    {
+        return v != null && v.HasMode ? v.Width + "×" + v.Height : "—";
+    }
+
+    static string PathRefreshText(PathView v)
+    {
+        return v != null && v.HasMode ? Inv(v.RefreshHz, "0.00") + " Hz" : "—";
+    }
+
+    static string PathPixelClockText(PathView v)
+    {
+        return v != null && v.HasMode ? Inv(v.PixelClockMHz, "0.0") + " MHz" : "—";
+    }
+
+    static string PathColorText(PathView v)
+    {
+        return v != null && v.Color.Length > 0 ? v.Color : "—";
+    }
+
+    static string PathScanText(PathView v)
+    {
+        return v != null && v.ScanText.Length > 0 ? v.ScanText : "—";
+    }
+
+    static string FormatPath(PathView v)
+    {
+        StringBuilder b = new StringBuilder();
+        b.Append(v.Monitor.Length > 0 ? v.Monitor : "(未命名显示器)");
+        if (v.HasMode)
+            b.Append(" · ").Append(v.Width).Append("×").Append(v.Height)
+                .Append(" @ ").Append(Inv(v.RefreshHz, "0.00")).Append(" Hz")
+                .Append(" · ").Append(Inv(v.PixelClockMHz, "0.0")).Append(" MHz");
+        if (v.Color.Length > 0) b.Append(" · ").Append(v.Color);
+        b.Append(" · 扫描").Append(v.ScanText);
+        return b.ToString();
+    }
+
+    static bool TryReadTargetEdid(Luid adapterId, uint targetId, out bool edidValid)
+    {
+        edidValid = false;
+        TargetDeviceName tn = new TargetDeviceName();
+        tn.Header.Type = 2;
+        tn.Header.Size = (uint)Marshal.SizeOf(typeof(TargetDeviceName));
+        tn.Header.AdapterId = adapterId;
+        tn.Header.Id = targetId;
+        if (DisplayConfigGetDeviceInfoName(ref tn) != 0) return false;
+        edidValid = (tn.Flags & 4) != 0;
+        return true;
+    }
+
+    static bool TryFindDpDisplayId(IntPtr gpu, out uint displayId, out bool apiAvailable)
+    {
+        displayId = 0;
+        apiAvailable = Nv.HasDpAux;
+        if (!apiAvailable) return false;
+        uint count = 0;
+        int rc = Nv.GetConnectedDisplayIds(gpu, IntPtr.Zero, ref count, 0);
+        if (rc != 0 || count == 0 || count > 64) return false;
+        int size = Marshal.SizeOf(typeof(NvGpuDisplayIds));
+        IntPtr arr = Marshal.AllocHGlobal(size * (int)count);
+        try
+        {
+            for (int i = 0; i < size * (int)count; i++) Marshal.WriteByte(arr, i, 0);
+            for (int i = 0; i < (int)count; i++) Marshal.WriteInt32(arr, i * size, 0x00010010);
+            uint actual = count;
+            rc = Nv.GetConnectedDisplayIds(gpu, arr, ref actual, 0);
+            if (rc != 0) return false;
+            for (int i = 0; i < (int)actual; i++)
+            {
+                int off = i * size;
+                uint type = (uint)Marshal.ReadInt32(arr, off + 4);
+                uint id = (uint)Marshal.ReadInt32(arr, off + 8);
+                uint flags = (uint)Marshal.ReadInt32(arr, off + 12);
+                if (type != 7) continue;
+                if ((flags & (1u << 6)) == 0 && (flags & (1u << 17)) == 0) continue;
+                displayId = id;
+                return true;
+            }
+            return false;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(arr);
+        }
+    }
+
+    static int ReadDpcdBlock(uint displayId, uint address, int length, out byte[] data, out int result)
+    {
+        data = new byte[length];
+        result = 0;
+        if (!Nv.HasDpAux || length <= 0 || length > 16) return -1;
+        IntPtr req = Marshal.AllocHGlobal(0x68);
+        try
+        {
+            int lastRc = -1;
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                for (int i = 0; i < 0x68; i++) Marshal.WriteByte(req, i, 0);
+                Marshal.WriteInt32(req, 0, 0x00010028);
+                Marshal.WriteInt32(req, 4, unchecked((int)displayId));
+                Marshal.WriteInt32(req, 8, 1);
+                Marshal.WriteInt32(req, 12, unchecked((int)address));
+                Marshal.WriteInt32(req, 0x20, length - 1);
+                int rc = Nv.DpAuxChannelControl(displayId, req, 0x68);
+                lastRc = rc;
+                result = Marshal.ReadInt32(req, 0x24);
+                if (rc == 0 && result == 0)
+                {
+                    for (int i = 0; i < length; i++) data[i] = Marshal.ReadByte(req, 0x10 + i);
+                    return 0;
+                }
+                if (rc != 0) return rc;
+                Thread.Sleep(10);
+            }
+            return lastRc;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(req);
+        }
+    }
+
+    static string DpcdErrorText(string stage, int rc, int result)
+    {
+        if (rc != 0) return stage + ": AUX 调用失败（rc=" + rc + "）";
+        if (result == 255) return stage + ": AUX 超时（握手失败）";
+        return stage + ": AUX 失败（result=0x" + result.ToString("x") + "）";
+    }
+
+    static string DescribeDpcd(byte[] cap, byte[] cfg, byte[] st, out bool trained, out bool training)
+    {
+        trained = false;
+        training = false;
+        if (cap == null || cfg == null || st == null || cap.Length < 3 || cfg.Length < 4 || st.Length < 8)
+            return "数据不完整";
+        int rev = cap[0];
+        int rate = cfg[0];
+        int lanes = cfg[1] & 0x1F;
+        int pattern = cfg[2] & 0x03;
+        int lane01 = st[2];
+        int lane23 = st[3];
+        bool ok = lanes > 0 && (lane01 & 0x07) == 0x07;
+        if (lanes > 1) ok = ok && (lane01 & 0x70) == 0x70;
+        if (lanes > 2) ok = ok && (lane23 & 0x07) == 0x07;
+        if (lanes > 3) ok = ok && (lane23 & 0x70) == 0x70;
+        string link = "DPCD " + (rev >> 4) + "." + (rev & 0x0F) + " " + LinkRateName(rate) + " × " + lanes + " 通道";
+        if (pattern != 0)
+        {
+            training = true;
+            return "训练中（pattern " + pattern + "，" + link + "）";
+        }
+        if (ok)
+        {
+            trained = true;
+            return "已训练（" + link + "）";
+        }
+        return "训练未完成（" + link + "，lane=" + Hex((uint)lane01) + "/" + Hex((uint)lane23) + "）";
+    }
+
+    static int ReadI2c(IntPtr gpu, uint mask, byte address, byte register, out byte value)
+    {
+        value = 0;
+        if (!Nv.HasI2c) return -1;
+        IntPtr regBuf = Marshal.AllocHGlobal(1);
+        IntPtr dataBuf = Marshal.AllocHGlobal(1);
+        try
+        {
+            Marshal.WriteByte(regBuf, register);
+            Marshal.WriteByte(dataBuf, 0);
+            NvI2cInfo info = new NvI2cInfo();
+            info.Version = (3u << 16) | (uint)Marshal.SizeOf(typeof(NvI2cInfo));
+            info.DisplayMask = mask;
+            info.IsDdcPort = 1;
+            info.I2cDevAddress = address;
+            info.I2cRegAddress = regBuf;
+            info.RegAddrSize = 1;
+            info.Data = dataBuf;
+            info.CbSize = 1;
+            info.I2cSpeed = 0xFFFF;
+            int rc = Nv.I2cRead(gpu, ref info);
+            if (rc == 0) value = Marshal.ReadByte(dataBuf);
+            return rc;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(regBuf);
+            Marshal.FreeHGlobal(dataBuf);
+        }
+    }
+
+    static string ReadScdc(IntPtr gpu, uint mask, out bool ok, out bool enabled, out bool locked, out string raw)
+    {
+        ok = false;
+        enabled = false;
+        locked = false;
+        raw = "";
+        byte b20;
+        byte b21;
+        int r20 = ReadI2c(gpu, mask, 0xA8, 0x20, out b20);
+        int r21 = ReadI2c(gpu, mask, 0xA8, 0x21, out b21);
+        raw = "0x20=0x" + b20.ToString("x2") + " 0x21=0x" + b21.ToString("x2") + " (rc " + r20 + "/" + r21 + ")";
+        if (r20 != 0 || r21 != 0) return "读不到";
+        ok = true;
+        enabled = (b20 & 2) != 0;
+        locked = (b21 & 1) != 0;
+        return (enabled ? "开" : "关") + " / " + (locked ? "已锁定" : "未锁定");
+    }
+
+    static string ReadDpLink(IntPtr gpu, uint mask, out string raw)
+    {
+        raw = "";
+        if (!Nv.HasDpInfo || !Nv.HasDisplayHandles) return "接口不可用";
+        for (int i = 0; i < 16; i++)
+        {
+            IntPtr handle;
+            int rc = Nv.EnumDisplay((uint)i, out handle);
+            if (rc != 0) break;
+            uint outputId;
+            if (Nv.GetAssociatedOutput(handle, out outputId) != 0) continue;
+            if (outputId != mask) continue;
+            IntPtr buf = Marshal.AllocHGlobal(44);
+            try
+            {
+                for (int k = 0; k < 44; k++) Marshal.WriteByte(buf, k, 0);
+                Marshal.WriteInt32(buf, 0, 0x1002C);
+                int r = Nv.GetDpInfo(handle, outputId, buf);
+                if (r != 0)
+                {
+                    raw = "GetDisplayPortInfo rc=" + r;
+                    return "读取失败（" + r + "）";
+                }
+                uint flags = (uint)Marshal.ReadInt32(buf, 40);
+                raw = "dpcd=" + Hex((uint)Marshal.ReadInt32(buf, 4)) + " maxRate=" + Marshal.ReadInt32(buf, 8) +
+                      " maxLanes=" + Marshal.ReadInt32(buf, 12) + " curRate=" + Marshal.ReadInt32(buf, 16) +
+                      " curLanes=" + Marshal.ReadInt32(buf, 20) + " fmt=" + Marshal.ReadInt32(buf, 24) +
+                      " bpc=" + Marshal.ReadInt32(buf, 36) + " flags=" + Hex(flags);
+                if ((flags & 1) == 0) return "未启用";
+                int rate = Marshal.ReadInt32(buf, 16);
+                int lanes = Marshal.ReadInt32(buf, 20);
+                int fmt = Marshal.ReadInt32(buf, 24);
+                int bpc = Marshal.ReadInt32(buf, 36);
+                return LinkRateName(rate) + " × " + lanes + " 通道 / " + DpColorFormatName((uint)fmt) + " " + DpBpcText(bpc);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buf);
+            }
+        }
+        return "未找到显示器句柄";
+    }
+
+    static string JoinActivePaths(List<PathView> views, PathView j1Path, PathView j5Path, bool multiline)
+    {
+        if (views.Count == 0) return "（Windows 未返回活动路径）";
+        List<PathView> ordered = OrderedPaths(views, j1Path, j5Path);
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < ordered.Count; i++)
+        {
+            if (i > 0) b.Append(multiline ? "\r\n" : "；");
+            PathView v = ordered[i];
+            b.Append(PortShortLabel(v, j1Path, j5Path)).Append("：");
+            b.Append(v.Monitor.Length > 0 ? v.Monitor : "未命名显示器");
+            if (v.HasMode)
+                b.Append("（").Append(v.Width).Append("×").Append(v.Height)
+                    .Append("@").Append(Inv(v.RefreshHz, "0.00")).Append("Hz）");
+        }
+        return b.ToString();
+    }
+
+    public static Snapshot Collect()
+    {
+        Snapshot s = new Snapshot();
+        string time = DateTime.Now.ToString("HH:mm:ss");
+        bool nvOk = false;
+        string nvErr = "";
+        uint allOut = 0, conn = 0, active = 0;
+        IntPtr gpu = IntPtr.Zero;
+        bool nvLuidValid = false;
+        Luid nvLuid = new Luid();
+
+        try
+        {
+            if (!Nv.Ensure(out nvErr))
+            {
+                // nvErr set by Ensure
+            }
+            else
+            {
+                int rc = Nv.Init();
+                if (rc != 0) nvErr = "NvAPI_Initialize 失败（" + rc + "）";
+                else
+                {
+                    IntPtr arr = Marshal.AllocHGlobal(IntPtr.Size * 64);
+                    try
+                    {
+                        uint count;
+                        rc = Nv.EnumPhysical(arr, out count);
+                        if (rc == 0 && count > 0) gpu = Marshal.ReadIntPtr(arr, 0);
+                        else nvErr = "找不到 NVIDIA 物理显卡（rc=" + rc + "）";
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(arr);
+                    }
+                    if (gpu != IntPtr.Zero)
+                    {
+                        int r1 = Nv.GetAll(gpu, out allOut);
+                        int r2 = Nv.GetConnected(gpu, out conn);
+                        int r3 = Nv.GetActive(gpu, out active);
+                        if (r1 == 0 && r2 == 0 && r3 == 0) nvOk = true;
+                        else nvErr = "显卡输出状态读取失败（" + r1 + "/" + r2 + "/" + r3 + "）";
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            nvErr = ex.Message;
+        }
+
+        if (gpu != IntPtr.Zero && Nv.HasLuid)
+        {
+            try
+            {
+                IntPtr logical;
+                if (Nv.GetLogical(gpu, out logical) == 0 && logical != IntPtr.Zero)
+                {
+                    int size = IntPtr.Size == 8 ? 568 : 300;
+                    int offset = IntPtr.Size == 8 ? 8 : 4;
+                    IntPtr luidBuf = Marshal.AllocHGlobal(8);
+                    IntPtr data = Marshal.AllocHGlobal(size);
+                    try
+                    {
+                        for (int i = 0; i < 8; i++) Marshal.WriteByte(luidBuf, i, 0);
+                        for (int i = 0; i < size; i++) Marshal.WriteByte(data, i, 0);
+                        Marshal.WriteInt32(data, 0, (1 << 16) | size);
+                        Marshal.WriteIntPtr(data, offset, luidBuf);
+                        if (Nv.GetLogicalInfo(logical, data) == 0)
+                        {
+                            nvLuid.LowPart = (uint)Marshal.ReadInt32(luidBuf, 0);
+                            nvLuid.HighPart = Marshal.ReadInt32(luidBuf, 4);
+                            nvLuidValid = true;
+                        }
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(data);
+                        Marshal.FreeHGlobal(luidBuf);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        s.NvOk = nvOk;
+        s.NvError = nvErr;
+        s.J1Unlocked = nvOk && (allOut & 0x400) != 0;
+        s.J5Unlocked = nvOk && (allOut & 0x100) != 0;
+        s.J1Active = nvOk && (active & 0x400) != 0;
+        s.J5Active = nvOk && (active & 0x100) != 0;
+
+        List<PathView> views = new List<PathView>();
+        PathInfo[] activePaths;
+        ModeInfo[] activeModes;
+        int qdcRc = QueryPaths(2, out activePaths, out activeModes);
+        PathInfo[] allPaths = null;
+        ModeInfo[] allModes;
+        if (qdcRc == 0)
+        {
+            for (int i = 0; i < activePaths.Length; i++)
+            {
+                if ((activePaths[i].Flags & 1) == 0) continue;
+                if (nvLuidValid && !SameLuid(activePaths[i].SourceInfo.AdapterId, nvLuid)) continue;
+                views.Add(ReadPath(activePaths[i], activeModes));
+            }
+            int allRc = QueryPaths(1, out allPaths, out allModes);
+            if (allRc != 0) allPaths = null;
+        }
+
+        PathView j5Path = null;
+        PathView j1Path = null;
+        if (nvOk)
+        {
+            if (s.J5Active)
+            {
+                j5Path = FirstByTech(views, 5, null);
+                if (j5Path == null) j5Path = FirstAny(views, null);
+            }
+            if (s.J1Active)
+            {
+                j1Path = FirstByTech(views, 10, j5Path);
+                if (j1Path == null) j1Path = FirstByTech(views, 11, j5Path);
+                if (j1Path == null) j1Path = FirstAny(views, j5Path);
+            }
+            if (s.J5Active && j5Path == null) j5Path = FirstAny(views, j1Path);
+        }
+
+        if (qdcRc != 0)
+            s.PathsText = "Windows 显示路径读取失败（错误号 " + qdcRc + "）";
+        else if (views.Count == 0)
+            s.PathsText = nvLuidValid ? "本卡当前没有活动显示输出。" : "无法确认本卡输出归属，系统当前没有活动显示路径。";
+        else
+        {
+            StringBuilder pb = new StringBuilder();
+            if (!nvLuidValid) pb.Append("（无法确认本卡输出归属，以下为系统全部活动路径）\r\n");
+            List<PathView> ordered = nvLuidValid ? OrderedPaths(views, j1Path, j5Path) : views;
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                if (i > 0) pb.Append("\r\n");
+                PathView pv = ordered[i];
+                PathView lj1 = nvLuidValid ? j1Path : null;
+                PathView lj5 = nvLuidValid ? j5Path : null;
+                pb.Append(PortShortLabel(pv, lj1, lj5)).Append("：").Append(FormatPath(pv));
+            }
+            s.PathsText = pb.ToString();
+        }
+
+        bool availKnown = false;
+        bool hdmiAvailable = false;
+        bool dpAvailable = false;
+        bool j1TargetSeen = false;
+        bool j5TargetSeen = false;
+        bool j1EdidValid = false;
+        bool j5EdidValid = false;
+        if (nvLuidValid && allPaths != null)
+        {
+            availKnown = true;
+            for (int i = 0; i < allPaths.Length; i++)
+            {
+                PathInfo p = allPaths[i];
+                if (!SameLuid(p.SourceInfo.AdapterId, nvLuid)) continue;
+                if (p.TargetInfo.TargetAvailable == 0) continue;
+                uint tech = p.TargetInfo.OutputTechnology;
+                if (tech != 5 && !IsDpTech(tech)) continue;
+                bool edid;
+                bool edidRc = TryReadTargetEdid(p.TargetInfo.AdapterId, p.TargetInfo.Id, out edid);
+                if (tech == 5)
+                {
+                    hdmiAvailable = true;
+                    j5TargetSeen = true;
+                    if (edidRc && edid) j5EdidValid = true;
+                }
+                else
+                {
+                    dpAvailable = true;
+                    j1TargetSeen = true;
+                    if (edidRc && edid) j1EdidValid = true;
+                }
+            }
+        }
+
+        if (nvOk)
+        {
+            s.J1Connected = s.J1Active || (availKnown && dpAvailable) || (conn & 0x400) != 0;
+            s.J5Connected = s.J5Active || (availKnown && hdmiAvailable) || (conn & 0x100) != 0;
+        }
+        else
+        {
+            s.J1Connected = availKnown && dpAvailable;
+            s.J5Connected = availKnown && hdmiAvailable;
+        }
+
+        string j1Conn = s.J1Connected ? "是" : (availKnown ? "否" : "未知");
+        string j5Conn = s.J5Connected ? "是" : (availKnown ? "否" : "未知");
+        string j1EdidStatus = j1TargetSeen ? (j1EdidValid ? "已读" : "未读") : "—";
+        string j5EdidStatus = j5TargetSeen ? (j5EdidValid ? "已读" : "未读") : "—";
+
+        if (j1EdidStatus == "—" && j1Path != null) j1EdidStatus = j1Path.EdidValid ? "已读" : "未读";
+        if (j5EdidStatus == "—" && j5Path != null) j5EdidStatus = j5Path.EdidValid ? "已读" : "未读";
+
+        string j5ScdcText = "—";
+        string j1ScdcText = "—";
+        string j1DpText = "—";
+        bool scdcWarn = false;
+        bool j1HdmiMode = s.J1Active && j1Path != null && j1Path.Tech == 5;
+        bool dpPresent = false;
+        bool dpTrained = false;
+        bool dpTraining = false;
+        bool dpAuxTimeout = false;
+        bool dpAuxError = false;
+        string dpcdText = "—";
+        StringBuilder scdcRaw = new StringBuilder();
+        StringBuilder dpRaw = new StringBuilder();
+        StringBuilder dpcdRaw = new StringBuilder();
+
+        if (nvOk && gpu != IntPtr.Zero)
+        {
+            bool j5TryScdc = s.J5Active && (j5Path == null || j5Path.Tech == 5);
+            if (j5TryScdc)
+            {
+                bool ok, enabled, locked;
+                string raw;
+                string st = ReadScdc(gpu, 0x100, out ok, out enabled, out locked, out raw);
+                j5ScdcText = st;
+                if (scdcRaw.Length > 0) scdcRaw.Append("\r\n");
+                scdcRaw.Append("J5 HDMI: ").Append(raw);
+                if (j5Path != null && j5Path.PixelClockMHz > 340 && (!ok || !enabled || !locked)) scdcWarn = true;
+            }
+
+            if (j1HdmiMode)
+            {
+                bool ok, enabled, locked;
+                string raw;
+                string st = ReadScdc(gpu, 0x400, out ok, out enabled, out locked, out raw);
+                j1ScdcText = st;
+                if (scdcRaw.Length > 0) scdcRaw.Append("\r\n");
+                scdcRaw.Append("J1 HDMI: ").Append(raw);
+                if (j1Path.PixelClockMHz > 340 && (!ok || !enabled || !locked)) scdcWarn = true;
+            }
+            else if (s.J1Active)
+            {
+                string raw;
+                j1DpText = ReadDpLink(gpu, 0x400, out raw);
+                if (raw.Length > 0) dpRaw.Append("J1 DP: ").Append(raw);
+            }
+
+            if (!j1HdmiMode && (s.J1Active || s.J1Connected))
+            {
+                uint dpDisplayId;
+                bool apiAvailable;
+                bool found = TryFindDpDisplayId(gpu, out dpDisplayId, out apiAvailable);
+                if (!apiAvailable)
+                {
+                    dpcdText = "接口不可用";
+                }
+                else if (!found)
+                {
+                    dpcdText = "未检测到 DP 显示器";
+                }
+                else
+                {
+                    dpPresent = true;
+                    byte[] cap;
+                    byte[] cfg;
+                    byte[] st;
+                    int res;
+                    int rc = ReadDpcdBlock(dpDisplayId, 0x000, 16, out cap, out res);
+                    if (rc != 0 || res != 0)
+                    {
+                        dpcdText = DpcdErrorText("DPCD 能力", rc, res);
+                        dpAuxTimeout = rc == 0 && res == 255;
+                        dpAuxError = !dpAuxTimeout;
+                        dpcdRaw.Append("id=").Append(Hex(dpDisplayId));
+                    }
+                    else
+                    {
+                        dpcdRaw.Append("id=").Append(Hex(dpDisplayId)).Append(" cap=").Append(HexBytes(cap));
+                        int rc2 = ReadDpcdBlock(dpDisplayId, 0x100, 8, out cfg, out res);
+                        if (rc2 != 0 || res != 0)
+                        {
+                            dpcdText = DpcdErrorText("DPCD 链路配置", rc2, res);
+                            dpAuxTimeout = rc2 == 0 && res == 255;
+                            dpAuxError = !dpAuxTimeout;
+                        }
+                        else
+                        {
+                            dpcdRaw.Append(" cfg=").Append(HexBytes(cfg));
+                            int rc3 = ReadDpcdBlock(dpDisplayId, 0x200, 8, out st, out res);
+                            if (rc3 != 0 || res != 0)
+                            {
+                                dpcdText = DpcdErrorText("DPCD 链路状态", rc3, res);
+                                dpAuxTimeout = rc3 == 0 && res == 255;
+                                dpAuxError = !dpAuxTimeout;
+                            }
+                            else
+                            {
+                                dpcdRaw.Append(" status=").Append(HexBytes(st));
+                                bool trained;
+                                bool training;
+                                dpcdText = DescribeDpcd(cap, cfg, st, out trained, out training);
+                                dpTrained = trained;
+                                dpTraining = training;
+                            }
+                        }
+                    }
+                }
+            }
+            else if (!j1HdmiMode)
+            {
+                dpcdText = "未检测到 DP 显示器";
+            }
+        }
+
+        if (nvOk)
+        {
+            s.J1Status = "解锁: " + YesNo(s.J1Unlocked) + "   输出: " + YesNo(s.J1Active);
+            s.J5Status = "解锁: " + YesNo(s.J5Unlocked) + "   输出: " + YesNo(s.J5Active);
+        }
+        else
+        {
+            s.J1Status = "解锁: 读不到   输出: 读不到";
+            s.J5Status = "解锁: 读不到   输出: 读不到";
+        }
+
+        string j1Proto = (j1Path != null) ? j1Path.Protocol : "—";
+        string j5Proto = (j5Path != null) ? j5Path.Protocol : "—";
+        string j1Monitor = (j1Path != null && j1Path.Monitor.Length > 0) ? j1Path.Monitor : "—";
+        string j5Monitor = (j5Path != null && j5Path.Monitor.Length > 0) ? j5Path.Monitor : "—";
+        string j1LinkLine = j1HdmiMode ? "HDMI 加扰: " + j1ScdcText : "DP 链路: " + j1DpText + " ｜ DPCD: " + dpcdText;
+        string j5LinkLine = "HDMI 加扰: " + j5ScdcText;
+        s.J1Detail = "连接: " + j1Conn + " ｜ 协议: " + j1Proto + " ｜ 显示器: " + j1Monitor + " ｜ EDID: " + j1EdidStatus + "\r\n" + j1LinkLine;
+        s.J5Detail = "连接: " + j5Conn + " ｜ 协议: " + j5Proto + " ｜ 显示器: " + j5Monitor + " ｜ EDID: " + j5EdidStatus + "\r\n" + j5LinkLine;
+        s.ScdcRaw = scdcRaw.ToString();
+        s.DpRaw = dpRaw.ToString();
+        s.DpcdRaw = dpcdRaw.ToString();
+        s.J1ConnText = j1Conn;
+        s.J5ConnText = j5Conn;
+        s.J1Protocol = j1Proto;
+        s.J5Protocol = j5Proto;
+        s.J1Monitor = j1Monitor;
+        s.J5Monitor = j5Monitor;
+        s.J1Edid = j1EdidStatus;
+        s.J5Edid = j5EdidStatus;
+        s.J1PathResolution = PathResolutionText(j1Path);
+        s.J5PathResolution = PathResolutionText(j5Path);
+        s.J1PathRefresh = PathRefreshText(j1Path);
+        s.J5PathRefresh = PathRefreshText(j5Path);
+        s.J1PathPixelClock = PathPixelClockText(j1Path);
+        s.J5PathPixelClock = PathPixelClockText(j5Path);
+        s.J1PathColor = PathColorText(j1Path);
+        s.J5PathColor = PathColorText(j5Path);
+        s.J1PathScan = PathScanText(j1Path);
+        s.J5PathScan = PathScanText(j5Path);
+        s.J1DpLink = j1HdmiMode ? "—" : j1DpText;
+        int slash = s.J1DpLink.IndexOf(" / ");
+        if (slash > 0) s.J1DpLink = s.J1DpLink.Substring(0, slash);
+        s.J5DpLink = "—";
+        if (!nvOk)
+        {
+            s.J1Handshake = "—";
+            s.J5Handshake = "—";
+        }
+        else
+        {
+            string dpcdShort;
+            if (dpAuxTimeout) dpcdShort = "AUX超时";
+            else if (dpAuxError) dpcdShort = "AUX失败";
+            else if (dpPresent && dpTraining) dpcdShort = "训练中";
+            else if (dpPresent && dpTrained) dpcdShort = "已训练";
+            else if (dpPresent) dpcdShort = "训练未完成";
+            else if (dpcdText == "接口不可用") dpcdShort = "接口不可用";
+            else if (dpcdText == "未检测到 DP 显示器") dpcdShort = "未接 DP";
+            else dpcdShort = "—";
+            s.J1Handshake = j1HdmiMode ? ("SCDC " + j1ScdcText) : ("DPCD " + dpcdShort);
+            s.J5Handshake = s.J5Active ? ("SCDC " + j5ScdcText) : "—";
+        }
+
+        if (nvOk)
+            s.RawLine = "原始位: allOut=" + Hex(allOut) + " conn=" + Hex(conn) + " active=" + Hex(active) + "   更新 " + time;
+        else
+            s.RawLine = "显卡接口: " + nvErr + "   更新 " + time;
+
+        bool scanUnchanged = false;
+        bool scanKnownAny = false;
+        for (int i = 0; i < views.Count; i++)
+        {
+            if (views[i].ScanKnown)
+            {
+                scanKnownAny = true;
+                if (!views[i].ScanOk) scanUnchanged = true;
+            }
+        }
+
+        StringBuilder v = new StringBuilder();
+        s.Severity = 0;
+        if (!nvOk)
+        {
+            v.Append("显卡接口读取失败：").Append(nvErr).Append("。无法判断解锁位/活动位，请确认 NVIDIA 驱动正常后点“刷新”。");
+            s.Severity = 2;
+        }
+        else if (!s.J1Unlocked && !s.J5Unlocked)
+        {
+            v.Append("显示输出未解锁：全部输出位（allOut）没有包含 0x100（J5）或 0x400（J1）。请确认显示解锁配置（V19）已生效后重启。");
+            s.Severity = 2;
+        }
+        else if (!s.J1Active && !s.J5Active)
+        {
+            if (s.J1Connected || s.J5Connected)
+            {
+                v.Append("显示引擎已解锁，且检测到显示器，但 Windows 没有活动输出。检查显示器输入源/线材，或在 Windows 显示设置中启用该显示器。");
+                s.Severity = 1;
+            }
+            else if (!availKnown)
+            {
+                v.Append("显示引擎已解锁，但无法确认是否连接显示器（Windows 显示路径读取失败或无法确认本卡输出归属）；请确认 NVIDIA 驱动正常后点“刷新”。");
+                s.Severity = 1;
+            }
+            else
+            {
+                v.Append("显示引擎已解锁，但当前没有活动输出，也没检测到显示器。检查线材/转接头/显示器输入源；J5 实际输出 HDMI，纯 DVI 显示器需用 J1 DP。");
+                s.Severity = 1;
+            }
+        }
+        else
+        {
+            if (!nvLuidValid)
+            {
+                v.Append("驱动报告本卡活动输出位已置位，但无法确认该输出对应哪条 Windows 活动路径；请检查显示器/驱动后点“刷新”。");
+                s.Severity = 1;
+            }
+            else if (scanUnchanged)
+            {
+                v.Append("Windows 报告有活动输出，但显卡扫描行没有变化，输出可能未真正工作（驱动/链路异常）。");
+                s.Severity = 2;
+            }
+            else
+            {
+                v.Append("显卡正在输出：\r\n");
+                v.Append(JoinActivePaths(views, j1Path, j5Path, true));
+                v.Append("\r\n若屏幕仍无图或纯色，问题更可能在信号链（线材、转接头、显示器输入源）或色彩/协议匹配，而不是显卡没有输出。");
+                s.Severity = 0;
+            }
+            if (nvLuidValid && !scanKnownAny && views.Count > 0)
+            {
+                v.Append(" 扫描行读取失败，未能验证硬件是否在扫描。");
+                if (s.Severity == 0) s.Severity = 1;
+            }
+        }
+        if (scdcWarn)
+        {
+            v.Append(" 注意：HDMI 高带宽下 SCDC 加扰未开启/未锁定或读不到。");
+            if (s.Severity == 0) s.Severity = 1;
+        }
+        if (nvOk && s.J5Connected && j5EdidStatus == "未读")
+        {
+            v.Append(" J5 EDID 未读到（DDC/EDID 握手异常）。");
+            if (s.Severity == 0) s.Severity = 1;
+        }
+        if (nvOk && s.J1Connected && j1EdidStatus == "未读")
+        {
+            v.Append(" J1 EDID 未读到（DDC/EDID 握手异常）。");
+            if (s.Severity == 0) s.Severity = 1;
+        }
+        if (nvOk && !j1HdmiMode && (dpAuxTimeout || dpAuxError) && (s.J1Active || s.J1Connected))
+        {
+            v.Append(" DPCD 握手异常：").Append(dpcdText).Append("。");
+            if (s.Severity == 0) s.Severity = 1;
+        }
+        else if (nvOk && !j1HdmiMode && s.J1Active && dpPresent && dpTraining)
+        {
+            v.Append(" DPCD 显示仍在链路训练中。");
+            if (s.Severity < 2) s.Severity = 2;
+        }
+        else if (nvOk && !j1HdmiMode && s.J1Active && dpPresent && !dpTrained)
+        {
+            v.Append(" DPCD 链路训练未完成/失败。");
+            if (s.Severity < 2) s.Severity = 2;
+        }
+        else if (nvOk && !j1HdmiMode && s.J1Active && !dpPresent && Nv.HasDpAux)
+        {
+            v.Append(" 未找到 DP 显示器 ID，无法确认 DPCD 握手。");
+            if (s.Severity == 0) s.Severity = 1;
+        }
+        if (nvOk && !s.J1Unlocked && s.J5Unlocked)
+        {
+            v.Append(" J1 解锁位缺失（allOut 无 0x400）。");
+            if (s.Severity == 0) s.Severity = 1;
+        }
+        if (nvOk && !s.J5Unlocked && s.J1Unlocked)
+        {
+            v.Append(" J5 解锁位缺失（allOut 无 0x100）。");
+            if (s.Severity == 0) s.Severity = 1;
+        }
+        s.Verdict = v.ToString();
+
+        StringBuilder r = new StringBuilder();
+        r.AppendLine("40HX Control Panel 显示接口诊断");
+        r.AppendLine("时间: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+        r.AppendLine("适配器: " + (nvLuidValid ? ("标识 " + nvLuid.LowPart.ToString("x8") + ":" + nvLuid.HighPart.ToString()) : "未知"));
+        r.AppendLine(s.RawLine);
+        r.AppendLine("J1: " + s.J1Status + " | 连接=" + j1Conn);
+        r.AppendLine("  " + s.J1Detail.Replace("\r\n", " | "));
+        r.AppendLine("J5: " + s.J5Status + " | 连接=" + j5Conn);
+        r.AppendLine("  " + s.J5Detail.Replace("\r\n", " | "));
+        r.AppendLine("握手: J1 EDID=" + j1EdidStatus + " " + s.J1Handshake + " | J5 EDID=" + j5EdidStatus + " " + s.J5Handshake);
+        if (s.ScdcRaw.Length > 0) r.AppendLine("SCDC: " + s.ScdcRaw.Replace("\r\n", " | "));
+        if (s.DpRaw.Length > 0) r.AppendLine("DP: " + s.DpRaw.Replace("\r\n", " | "));
+        if (s.DpcdRaw.Length > 0) r.AppendLine("DPCD: " + s.DpcdRaw);
+        r.AppendLine("Windows 活动路径:");
+        r.AppendLine(s.PathsText);
+        r.AppendLine("诊断: " + s.Verdict);
+        r.AppendLine("提示:");
+        r.AppendLine(Notes);
+        s.ReportText = r.ToString();
+        return s;
+    }
+}
+
 public class MainForm : Form
 {
     readonly float dpiScale;
@@ -958,6 +2458,26 @@ public class MainForm : Form
     bool startHidden = false;
     volatile bool showRequested;
     System.Windows.Forms.Timer showTimer;
+    TabControl tabs;
+    TabPage pageMain, pageDisplay, pageLog;
+    ListView lvDisplay;
+    Label lblDisplayRaw, lblVerdict;
+    Button btnDisplayRefresh, btnDisplayCopy;
+    Label lblDisplayHint;
+    TextBox txtDisplayLog;
+    Button btnLogCopy, btnLogClear;
+    System.Windows.Forms.Timer displayTimer;
+    System.Windows.Forms.Timer displayEventTimer;
+    DisplayDiag.Snapshot lastDisplayReport;
+    DisplayDiag.Snapshot lastDisplaySnapshot;
+    volatile bool displayBusy;
+    StringBuilder displayLogBuilder = new StringBuilder();
+    string displayLogPath;
+    string lastDisplayEventKey = "";
+    const string DisplayHintText = "每 2 秒 + 显示事件刷新；仅本卡（NVIDIA）";
+    const int WM_DISPLAYCHANGE = 0x007E;
+    const int WM_DEVICECHANGE = 0x0219;
+    const int DBT_DEVNODES_CHANGED = 0x0007;
 
     public MainForm(bool startHidden)
     {
@@ -967,12 +2487,26 @@ public class MainForm : Form
             dpiScale = screenDc.DpiX / 96f;
         }
         GuiApp.LogPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "40hx.log");
+        displayLogPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "40hx-display.log");
         Text = "40HX Control Panel";
-        ClientSize = new Size(S(560), S(820));
+        ClientSize = new Size(S(560), S(850));
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         Font = new Font("Microsoft YaHei UI", 9F);
+
+        tabs = new TabControl { Bounds = R(0, 0, 560, 850), Font = new Font("Microsoft YaHei UI", 11F, FontStyle.Bold), SizeMode = TabSizeMode.Fixed };
+        tabs.ItemSize = new Size(S(140), S(34));
+        pageMain = new TabPage("主面板") { Font = this.Font };
+        pageMain.UseVisualStyleBackColor = true;
+        pageDisplay = new TabPage("显示接口") { Font = this.Font };
+        pageDisplay.UseVisualStyleBackColor = true;
+        pageLog = new TabPage("连接日志") { Font = this.Font };
+        pageLog.UseVisualStyleBackColor = true;
+        tabs.TabPages.Add(pageMain);
+        tabs.TabPages.Add(pageDisplay);
+        tabs.TabPages.Add(pageLog);
+        Controls.Add(tabs);
 
         var gbStatus = new GroupBox { Text = "状态", Bounds = R(12, 10, 536, 178) };
         lblName = AddLabel(gbStatus, 14, 24, 500);
@@ -984,7 +2518,7 @@ public class MainForm : Form
         lblMemClk = AddLabel(gbStatus, 280, 106, 250);
         lblMem = AddLabel(gbStatus, 14, 133, 250);
         lblUtil = AddLabel(gbStatus, 280, 133, 250);
-        Controls.Add(gbStatus);
+        pageMain.Controls.Add(gbStatus);
 
         var gbPower = new GroupBox { Text = "功耗墙", Bounds = R(12, 196, 536, 84) };
         trkPower = new TrackBar { Bounds = R(14, 30, 340, 45), TickFrequency = 5, LargeChange = 5, SmallChange = 1 };
@@ -1000,7 +2534,7 @@ public class MainForm : Form
             Log("功耗墙设为 " + numPower.Value + " W");
         });
         gbPower.Controls.AddRange(new Control[] { trkPower, numPower, btnPower });
-        Controls.Add(gbPower);
+        pageMain.Controls.Add(gbPower);
 
         var gbFan = new GroupBox { Text = "风扇转速（自动温控 / 下限 / 固定）", Bounds = R(12, 288, 536, 104) };
         trkFan = new TrackBar { Bounds = R(14, 30, 230, 45), TickFrequency = 5, LargeChange = 5, SmallChange = 1, Minimum = 0, Maximum = 100 };
@@ -1039,7 +2573,7 @@ public class MainForm : Form
             btnFan.Text = chkFanFixed.Checked ? "应用固定" : "应用下限";
         };
         gbFan.Controls.AddRange(new Control[] { trkFan, numFan, btnFan, btnAuto, chkFanFixed, lblFanWarn });
-        Controls.Add(gbFan);
+        pageMain.Controls.Add(gbFan);
 
         var gbClock = new GroupBox { Text = "核心频率（下限 / 固定）(MHz)", Bounds = R(12, 400, 536, 104) };
         trkGfx = new TrackBar { Bounds = R(14, 30, 230, 45), Minimum = 300, Maximum = 2100, TickFrequency = 100, LargeChange = 50, SmallChange = 10 };
@@ -1081,7 +2615,7 @@ public class MainForm : Form
         chkGfxFixed.CheckedChanged += (s, e) => { btnGfx.Text = chkGfxFixed.Checked ? "应用固定" : "应用下限"; };
         var lblGfxHint = new Label { Text = "作用：缓解低功耗档位切换造成的闪屏/顿挫；建议 900", Bounds = R(160, 74, 364, 18), ForeColor = SystemColors.GrayText, AutoSize = false };
         gbClock.Controls.AddRange(new Control[] { trkGfx, numGfx, btnGfx, btnGfxReset, chkGfxFixed, lblGfxHint });
-        Controls.Add(gbClock);
+        pageMain.Controls.Add(gbClock);
 
         var gbStripe = new GroupBox { Text = "显存恒频 7001 MHz（V19 补丁）", Bounds = R(12, 512, 536, 102) };
         lblStripe = AddLabel(gbStripe, 14, 22, 500);
@@ -1109,7 +2643,7 @@ public class MainForm : Form
         var lblStripeHint = new Label { Text = "作用：高刷显存跳频白条纹，需重启", Bounds = R(294, 50, 230, 20), ForeColor = SystemColors.GrayText, AutoSize = false };
         var lblStripeWarn = new Label { Text = "切换 DEVID / 一键解锁 / 升级驱动前，请先点『撤销补丁』并重启", Bounds = R(14, 80, 500, 18), ForeColor = Color.DarkRed, AutoSize = false };
         gbStripe.Controls.AddRange(new Control[] { lblStripe, btnStripeApply, btnStripeUndo, lblStripeHint, lblStripeWarn });
-        Controls.Add(gbStripe);
+        pageMain.Controls.Add(gbStripe);
 
         btnBurn = new Button { Text = "满载测试", Bounds = R(12, 622, 150, 30) };
         btnBurn.Click += (s, e) => ToggleBurn();
@@ -1117,24 +2651,52 @@ public class MainForm : Form
         btnRefresh.Click += (s, e) => RefreshStatus();
         chkKeep = new CheckBox { Text = "开机保持（风扇下限/固定才需后台）", Bounds = R(170, 624, 260, 24) };
         chkKeep.CheckedChanged += (s, e) => { if (!loading) { if (chkKeep.Checked) EnableKeep(); else DisableKeep(); } };
-        Controls.AddRange(new Control[] { btnBurn, btnRefresh, chkKeep });
+        pageMain.Controls.AddRange(new Control[] { btnBurn, btnRefresh, chkKeep });
 
-        var gbLog = new GroupBox { Text = "日志", Bounds = R(12, 660, 536, 146) };
-        txtLog = new TextBox { Bounds = R(14, 20, 506, 114), Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BackColor = Color.White };
+        var gbLog = new GroupBox { Text = "日志", Bounds = R(12, 660, 536, 120) };
+        txtLog = new TextBox { Bounds = R(14, 20, 506, 88), Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BackColor = Color.White };
         gbLog.Controls.Add(txtLog);
-        Controls.Add(gbLog);
+        pageMain.Controls.Add(gbLog);
 
+        BuildDisplayPage();
         Load += (s, e) => Init();
         timer = new System.Windows.Forms.Timer { Interval = 2000 };
-        timer.Tick += (s, e) => RefreshStatus();
+        timer.Tick += (s, e) => { if (Visible && tabs.SelectedTab == pageMain) RefreshStatus(); };
         timer.Start();
+        displayTimer = new System.Windows.Forms.Timer { Interval = 2000 };
+        displayTimer.Tick += (s, e) => { if (Visible) RefreshDisplayAsync(); };
+        displayTimer.Start();
+        displayEventTimer = new System.Windows.Forms.Timer { Interval = 700 };
+        displayEventTimer.Tick += (s, e) =>
+        {
+            if (!Visible) { displayEventTimer.Stop(); return; }
+            if (displayBusy) return;
+            displayEventTimer.Stop();
+            RefreshDisplayAsync();
+        };
+        tabs.SelectedIndexChanged += (s, e) =>
+        {
+            if (tabs.SelectedTab == pageMain) RefreshStatus();
+            else RefreshDisplayAsync();
+        };
         showTimer = new System.Windows.Forms.Timer { Interval = 300 };
         showTimer.Tick += (s, e) => { if (showRequested) { showRequested = false; ShowPanel(); } };
         showTimer.Start();
         VisibleChanged += (s, e) =>
         {
-            if (Visible) { if (!timer.Enabled) timer.Start(); RefreshStatus(); }
-            else { timer.Stop(); }
+            if (Visible)
+            {
+                if (!timer.Enabled) timer.Start();
+                if (!displayTimer.Enabled) displayTimer.Start();
+                if (tabs.SelectedTab == pageMain) RefreshStatus();
+                RefreshDisplayAsync();
+            }
+            else
+            {
+                timer.Stop();
+                displayTimer.Stop();
+                if (displayEventTimer != null) displayEventTimer.Stop();
+            }
         };
         burner.Message += (m) => { try { if (IsHandleCreated) BeginInvoke(new Action(() => Log(m))); } catch { } };
         fanKeeper.Message += (m) => { try { if (IsHandleCreated) BeginInvoke(new Action(() => Log(m))); } catch { } };
@@ -1148,6 +2710,8 @@ public class MainForm : Form
                 return;
             }
             burner.Stop();
+            displayTimer.Stop();
+            if (displayEventTimer != null) displayEventTimer.Stop();
             try { fanKeeper.Stop(); } catch { }
             if (tray != null) { try { tray.Visible = false; tray.Dispose(); } catch { } tray = null; }
             if (trayMenu != null) { try { trayMenu.Dispose(); } catch { } trayMenu = null; }
@@ -1175,6 +2739,519 @@ public class MainForm : Form
         }
     }
 
+    void BuildDisplayPage()
+    {
+        var gbTable = new GroupBox { Text = "接口状态与 Windows 显示路径（实时）", Bounds = R(12, 8, 536, 332) };
+        lvDisplay = new ListView
+        {
+            Bounds = R(14, 22, 506, 280),
+            View = View.Details,
+            FullRowSelect = true,
+            GridLines = true,
+            HeaderStyle = ColumnHeaderStyle.Nonclickable,
+            MultiSelect = false,
+            HideSelection = true,
+            TabStop = false
+        };
+        lvDisplay.Columns.Add("项目", S(100));
+        lvDisplay.Columns.Add("J1（DP，0x400）", S(193));
+        lvDisplay.Columns.Add("J5（DVI/HDMI，0x100）", S(193));
+        AddDisplayRow("解锁");
+        AddDisplayRow("输出");
+        AddDisplayRow("连接");
+        AddDisplayRow("协议");
+        AddDisplayRow("显示器");
+        AddDisplayRow("EDID");
+        AddDisplayRow("分辨率");
+        AddDisplayRow("刷新率");
+        AddDisplayRow("像素时钟");
+        AddDisplayRow("色彩");
+        AddDisplayRow("扫描");
+        AddDisplayRow("DP 链路");
+        AddDisplayRow("握手");
+        gbTable.Controls.Add(lvDisplay);
+        lblDisplayRaw = new Label { Bounds = R(14, 308, 506, 20), AutoSize = false, Text = "..." };
+        gbTable.Controls.Add(lblDisplayRaw);
+        pageDisplay.Controls.Add(gbTable);
+
+        var gbVerdict = new GroupBox { Text = "诊断提示", Bounds = R(12, 348, 536, 142) };
+        lblVerdict = new Label { Bounds = R(14, 22, 506, 110), AutoSize = false, Text = "读取中..." };
+        gbVerdict.Controls.Add(lblVerdict);
+        pageDisplay.Controls.Add(gbVerdict);
+
+        btnDisplayRefresh = new Button { Text = "刷新", Bounds = R(12, 498, 100, 30) };
+        btnDisplayRefresh.Click += (s, e) => RefreshDisplayAsync();
+        btnDisplayCopy = new Button { Text = "复制诊断+日志", Bounds = R(118, 498, 130, 30) };
+        btnDisplayCopy.Click += (s, e) => CopyDisplayReport();
+        lblDisplayHint = new Label { Bounds = R(256, 504, 292, 20), AutoSize = false, ForeColor = SystemColors.GrayText, Text = DisplayHintText };
+        pageDisplay.Controls.AddRange(new Control[] { btnDisplayRefresh, btnDisplayCopy, lblDisplayHint });
+
+        var gbNotes = new GroupBox { Text = "怎么看这张表 / 提示", Bounds = R(12, 536, 536, 250) };
+        var lblNotes = new Label { Bounds = R(14, 22, 506, 218), AutoSize = false, Text = DisplayDiag.Notes };
+        gbNotes.Controls.Add(lblNotes);
+        pageDisplay.Controls.Add(gbNotes);
+
+        pageLog.Padding = new Padding(S(10), S(8), S(10), S(8));
+        txtDisplayLog = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BackColor = Color.White, Dock = DockStyle.Fill };
+        var logBottom = new Panel { Dock = DockStyle.Bottom, Height = S(40) };
+        btnLogCopy = new Button { Text = "复制日志", Bounds = R(0, 4, 110, 30) };
+        btnLogCopy.Click += (s, e) => CopyDisplayLog();
+        btnLogClear = new Button { Text = "清空日志", Bounds = R(118, 4, 110, 30) };
+        btnLogClear.Click += (s, e) => ClearDisplayLog();
+        var lblLogHint = new Label { Text = "事件 + 每 2 秒；只追加变化", Bounds = R(238, 10, 292, 20), AutoSize = false, ForeColor = SystemColors.GrayText };
+        logBottom.Controls.AddRange(new Control[] { btnLogCopy, btnLogClear, lblLogHint });
+        pageLog.Controls.Add(txtDisplayLog);
+        pageLog.Controls.Add(logBottom);
+    }
+
+    void AddDisplayRow(string name)
+    {
+        var item = new ListViewItem(name);
+        item.SubItems.Add("—");
+        item.SubItems.Add("—");
+        item.UseItemStyleForSubItems = false;
+        lvDisplay.Items.Add(item);
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        base.WndProc(ref m);
+        if (m.Msg == WM_DISPLAYCHANGE || (m.Msg == WM_DEVICECHANGE && m.WParam.ToInt64() == DBT_DEVNODES_CHANGED))
+            DisplayEnvironmentChanged();
+    }
+
+    void DisplayEnvironmentChanged()
+    {
+        if (!IsHandleCreated || !Visible || displayEventTimer == null) return;
+        RefreshDisplayAsync();
+        displayEventTimer.Stop();
+        displayEventTimer.Start();
+    }
+
+    void RefreshDisplayAsync()
+    {
+        if (displayBusy || !IsHandleCreated) return;
+        displayBusy = true;
+        ThreadPool.QueueUserWorkItem(delegate(object state)
+        {
+            DisplayDiag.Snapshot snap = null;
+            string err = null;
+            try { snap = DisplayDiag.Collect(); }
+            catch (Exception ex) { err = ex.Message; }
+            try
+            {
+                if (!IsDisposed && IsHandleCreated)
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        displayBusy = false;
+                        if (err != null)
+                        {
+                            lblVerdict.Text = "诊断读取失败：" + err;
+                            lblVerdict.ForeColor = Color.DarkRed;
+                            if (lblDisplayHint != null) lblDisplayHint.Text = DisplayHintText;
+                            Log("显示诊断失败: " + err);
+                            return;
+                        }
+                        lastDisplayReport = snap;
+                        try { ApplyDisplayReport(snap); }
+                        catch (Exception ex)
+                        {
+                            lblVerdict.Text = "诊断显示失败：" + ex.Message;
+                            lblVerdict.ForeColor = Color.DarkRed;
+                            if (lblDisplayHint != null) lblDisplayHint.Text = DisplayHintText;
+                            Log("显示诊断应用失败: " + ex.Message);
+                        }
+                    }));
+                }
+                else
+                {
+                    displayBusy = false;
+                }
+            }
+            catch
+            {
+                displayBusy = false;
+            }
+        });
+    }
+
+    void ApplyDisplayReport(DisplayDiag.Snapshot s)
+    {
+        if (!Visible) return;
+        string rawBits = StripRawTime(s.RawLine);
+        string key = (s.NvOk ? "1" : "0") + "|" + (s.NvOk ? "" : s.NvError) + "|" +
+                     s.J1Unlocked + "|" + s.J1Active + "|" + s.J1ConnText + "|" + s.J1Protocol + "|" +
+                     s.J1Monitor + "|" + s.J1Edid + "|" + s.J1PathResolution + "|" + s.J1PathRefresh + "|" +
+                     s.J1PathPixelClock + "|" + s.J1PathColor + "|" + s.J1PathScan + "|" +
+                     s.J1DpLink + "|" + s.J1Handshake + "|" +
+                     s.J5Unlocked + "|" + s.J5Active + "|" + s.J5ConnText + "|" + s.J5Protocol + "|" +
+                     s.J5Monitor + "|" + s.J5Edid + "|" + s.J5PathResolution + "|" + s.J5PathRefresh + "|" +
+                     s.J5PathPixelClock + "|" + s.J5PathColor + "|" + s.J5PathScan + "|" +
+                     s.J5DpLink + "|" + s.J5Handshake + "|" +
+                     s.PathsText + "|" + s.Verdict + "|" + s.Severity + "|" + rawBits;
+        bool changed = key != lastDisplayEventKey;
+        if (!changed)
+        {
+            if (lblDisplayHint.Text != DisplayHintText) lblDisplayHint.Text = DisplayHintText;
+            return;
+        }
+
+        lvDisplay.BeginUpdate();
+        try
+        {
+            if (lblDisplayRaw.Text != rawBits) lblDisplayRaw.Text = rawBits;
+            lblVerdict.Text = s.Verdict;
+            lblVerdict.ForeColor = s.Severity >= 2 ? Color.DarkRed : (s.Severity == 1 ? Color.DarkOrange : SystemColors.ControlText);
+            if (s.NvOk)
+            {
+                SetDisplayCell(0, 1, s.J1Unlocked ? "是" : "否");
+                SetDisplayCell(0, 2, s.J5Unlocked ? "是" : "否");
+                SetDisplayCellColor(0, 1, s.J1Unlocked ? Color.FromArgb(0, 176, 0) : Color.DarkRed);
+                SetDisplayCellColor(0, 2, s.J5Unlocked ? Color.FromArgb(0, 176, 0) : Color.DarkRed);
+                SetDisplayCell(1, 1, s.J1Active ? "是" : "否");
+                SetDisplayCell(1, 2, s.J5Active ? "是" : "否");
+                SetDisplayCellColor(1, 1, s.J1Active ? Color.FromArgb(0, 176, 0) : SystemColors.ControlText);
+                SetDisplayCellColor(1, 2, s.J5Active ? Color.FromArgb(0, 176, 0) : SystemColors.ControlText);
+            }
+            else
+            {
+                SetDisplayCell(0, 1, "读不到");
+                SetDisplayCell(0, 2, "读不到");
+                SetDisplayCellColor(0, 1, Color.DarkOrange);
+                SetDisplayCellColor(0, 2, Color.DarkOrange);
+                SetDisplayCell(1, 1, "读不到");
+                SetDisplayCell(1, 2, "读不到");
+                SetDisplayCellColor(1, 1, Color.DarkOrange);
+                SetDisplayCellColor(1, 2, Color.DarkOrange);
+            }
+
+            SetConnectionCell(2, 1, s.J1ConnText);
+            SetConnectionCell(2, 2, s.J5ConnText);
+            SetDisplayCell(3, 1, s.J1Protocol);
+            SetDisplayCell(3, 2, s.J5Protocol);
+            SetDisplayCell(4, 1, s.J1Monitor);
+            SetDisplayCell(4, 2, s.J5Monitor);
+            SetEdidCell(5, 1, s.J1Edid);
+            SetEdidCell(5, 2, s.J5Edid);
+            SetDisplayCell(6, 1, s.J1PathResolution);
+            SetDisplayCell(6, 2, s.J5PathResolution);
+            SetDisplayCell(7, 1, s.J1PathRefresh);
+            SetDisplayCell(7, 2, s.J5PathRefresh);
+            SetDisplayCell(8, 1, s.J1PathPixelClock);
+            SetDisplayCell(8, 2, s.J5PathPixelClock);
+            SetDisplayCell(9, 1, s.J1PathColor);
+            SetDisplayCell(9, 2, s.J5PathColor);
+            SetDisplayCell(10, 1, s.J1PathScan);
+            SetDisplayCell(10, 2, s.J5PathScan);
+            SetDisplayCell(11, 1, s.J1DpLink);
+            SetDisplayCell(11, 2, s.J5DpLink);
+            SetDisplayCell(12, 1, s.J1Handshake);
+            SetDisplayCell(12, 2, s.J5Handshake);
+            SetDisplayCellColor(12, 1, HandshakeColor(s.J1Handshake));
+            SetDisplayCellColor(12, 2, HandshakeColor(s.J5Handshake));
+            lblDisplayHint.Text = DisplayHintText;
+        }
+        finally
+        {
+            lvDisplay.EndUpdate();
+        }
+
+        DisplayDiag.Snapshot previous = lastDisplaySnapshot;
+        bool initial = previous == null;
+        string title = initial ? "开始监测（初始状态）" : "状态变化（仅变化项）";
+        StringBuilder entry = new StringBuilder();
+        if (displayLogBuilder.Length > 0)
+        {
+            string existing = displayLogBuilder.ToString();
+            if (!existing.EndsWith("\r\n\r\n")) entry.Append("\r\n");
+        }
+        entry.Append("■ ").Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")).Append("  ").Append(title).Append("\r\n\r\n");
+
+        if (initial)
+        {
+            AppendLogPortFull(entry, "J1（DP，位 0x400）",
+                LogBool(s.NvOk, s.J1Unlocked), LogBool(s.NvOk, s.J1Active),
+                s.J1ConnText, s.J1Protocol, s.J1Monitor, s.J1Edid,
+                "DP 链路", s.J1DpLink, s.J1Handshake);
+            AppendLogPortFull(entry, "J5（DVI/HDMI，位 0x100）",
+                LogBool(s.NvOk, s.J5Unlocked), LogBool(s.NvOk, s.J5Active),
+                s.J5ConnText, s.J5Protocol, s.J5Monitor, s.J5Edid,
+                "", s.J5DpLink, s.J5Handshake);
+            AppendLogPathsFull(entry, s.PathsText);
+            entry.Append(rawBits).Append("\r\n\r\n");
+            if (s.Severity > 0) AppendLogVerdict(entry, s.Verdict);
+        }
+        else
+        {
+            int bodyStart = entry.Length;
+            AppendLogPortDelta(entry, "J1（DP，位 0x400）", previous, s, true);
+            AppendLogPortDelta(entry, "J5（DVI/HDMI，位 0x100）", previous, s, false);
+            AppendLogPathChanges(entry, previous.PathsText, s.PathsText);
+            if (StripRawTime(previous.RawLine) != rawBits)
+                entry.Append(rawBits).Append("\r\n\r\n");
+            if (entry.Length == bodyStart)
+            {
+                if (s.Verdict != previous.Verdict)
+                    AppendLogVerdict(entry, s.Verdict);
+                else if (s.Severity != previous.Severity)
+                    entry.Append("提示等级: ").Append(SeverityText(previous.Severity)).Append(" → ").Append(SeverityText(s.Severity)).Append("\r\n\r\n");
+                else
+                    entry.Append("状态文本已更新。\r\n\r\n");
+            }
+        }
+
+        AppendDisplayLog(entry.ToString());
+        lastDisplayEventKey = key;
+        lastDisplaySnapshot = s;
+    }
+
+    static string StripRawTime(string rawLine)
+    {
+        if (string.IsNullOrEmpty(rawLine)) return "";
+        int updateAt = rawLine.IndexOf("   更新 ");
+        return updateAt > 0 ? rawLine.Substring(0, updateAt) : rawLine;
+    }
+
+    static string LogBool(bool nvOk, bool value)
+    {
+        return nvOk ? (value ? "是" : "否") : "读不到";
+    }
+
+    static string SeverityText(int severity)
+    {
+        if (severity >= 2) return "警告";
+        if (severity == 1) return "注意";
+        return "正常";
+    }
+
+    static void AppendLogChange(StringBuilder b, string label, string before, string after)
+    {
+        if (before == after) return;
+        b.Append("  ").Append(label).Append(": ").Append(before).Append(" → ").Append(after).Append("\r\n");
+    }
+
+    static void AppendLogPortFull(StringBuilder entry, string title, string unlock, string output,
+        string conn, string protocol, string monitor, string edid, string linkLabel, string link, string handshake)
+    {
+        entry.Append(title).Append("\r\n");
+        entry.Append("  解锁: ").Append(unlock).Append("\r\n");
+        entry.Append("  输出: ").Append(output).Append("\r\n");
+        entry.Append("  连接: ").Append(conn).Append("\r\n");
+        if (protocol != "—") entry.Append("  协议: ").Append(protocol).Append("\r\n");
+        if (monitor != "—") entry.Append("  显示器: ").Append(monitor).Append("\r\n");
+        if (edid != "—") entry.Append("  EDID: ").Append(edid).Append("\r\n");
+        if (!string.IsNullOrEmpty(linkLabel) && link != "—")
+            entry.Append("  ").Append(linkLabel).Append(": ").Append(link).Append("\r\n");
+        if (handshake != "—") entry.Append("  握手: ").Append(handshake).Append("\r\n");
+        entry.Append("\r\n");
+    }
+
+    static void AppendLogPortDelta(StringBuilder entry, string title, DisplayDiag.Snapshot before, DisplayDiag.Snapshot after, bool j1)
+    {
+        StringBuilder b = new StringBuilder();
+        AppendLogChange(b, "解锁", LogBool(before.NvOk, j1 ? before.J1Unlocked : before.J5Unlocked), LogBool(after.NvOk, j1 ? after.J1Unlocked : after.J5Unlocked));
+        AppendLogChange(b, "输出", LogBool(before.NvOk, j1 ? before.J1Active : before.J5Active), LogBool(after.NvOk, j1 ? after.J1Active : after.J5Active));
+        AppendLogChange(b, "连接", j1 ? before.J1ConnText : before.J5ConnText, j1 ? after.J1ConnText : after.J5ConnText);
+        AppendLogChange(b, "协议", j1 ? before.J1Protocol : before.J5Protocol, j1 ? after.J1Protocol : after.J5Protocol);
+        AppendLogChange(b, "显示器", j1 ? before.J1Monitor : before.J5Monitor, j1 ? after.J1Monitor : after.J5Monitor);
+        AppendLogChange(b, "EDID", j1 ? before.J1Edid : before.J5Edid, j1 ? after.J1Edid : after.J5Edid);
+        AppendLogChange(b, "DP 链路", j1 ? before.J1DpLink : before.J5DpLink, j1 ? after.J1DpLink : after.J5DpLink);
+        AppendLogChange(b, "握手", j1 ? before.J1Handshake : before.J5Handshake, j1 ? after.J1Handshake : after.J5Handshake);
+        if (b.Length > 0)
+            entry.Append(title).Append("\r\n").Append(b).Append("\r\n");
+    }
+
+    static string[] SplitLogLines(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return new string[0];
+        return text.Replace("\r\n", "\n").Split(new char[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
+    }
+
+    static void AppendLogPathsFull(StringBuilder entry, string text)
+    {
+        string[] lines = SplitLogLines(text);
+        entry.Append("路径\r\n");
+        if (lines.Length == 0)
+        {
+            entry.Append("  —\r\n\r\n");
+            return;
+        }
+        for (int i = 0; i < lines.Length; i++)
+            entry.Append("  ").Append(lines[i]).Append("\r\n");
+        entry.Append("\r\n");
+    }
+
+    static void AppendLogPathChanges(StringBuilder entry, string beforeText, string afterText)
+    {
+        if (beforeText == afterText) return;
+        string[] oldLines = SplitLogLines(beforeText);
+        string[] newLines = SplitLogLines(afterText);
+        StringBuilder b = new StringBuilder();
+        int max = Math.Max(oldLines.Length, newLines.Length);
+        for (int i = 0; i < max; i++)
+        {
+            string oldLine = i < oldLines.Length ? oldLines[i] : null;
+            string newLine = i < newLines.Length ? newLines[i] : null;
+            if (oldLine == newLine) continue;
+            if (newLine != null) b.Append("  ").Append(newLine).Append("\r\n");
+            else if (oldLine != null) b.Append("  已消失: ").Append(oldLine).Append("\r\n");
+        }
+        if (b.Length > 0)
+            entry.Append("路径\r\n").Append(b).Append("\r\n");
+    }
+
+    static void AppendLogVerdict(StringBuilder entry, string verdict)
+    {
+        entry.Append("诊断提示:\r\n  ").Append((verdict ?? "").Replace("\r\n", "\r\n  ")).Append("\r\n\r\n");
+    }
+
+    void SetDisplayCell(int row, int col, string text)
+    {
+        var item = lvDisplay.Items[row].SubItems[col];
+        if (item.Text != text) item.Text = text;
+    }
+
+    void SetDisplayCellColor(int row, int col, Color color)
+    {
+        var item = lvDisplay.Items[row].SubItems[col];
+        if (item.ForeColor != color) item.ForeColor = color;
+    }
+
+    void SetConnectionCell(int row, int col, string text)
+    {
+        SetDisplayCell(row, col, text);
+        Color color = text == "是" ? Color.FromArgb(0, 176, 0) : (text == "未知" ? Color.DarkOrange : SystemColors.ControlText);
+        SetDisplayCellColor(row, col, color);
+    }
+
+    void SetEdidCell(int row, int col, string text)
+    {
+        SetDisplayCell(row, col, text);
+        Color color = text == "已读" ? Color.FromArgb(0, 176, 0) : (text == "未读" ? Color.DarkOrange : SystemColors.ControlText);
+        SetDisplayCellColor(row, col, color);
+    }
+
+    Color HandshakeColor(string text)
+    {
+        if (text == null) return SystemColors.ControlText;
+        if (text.IndexOf("失败") >= 0 || text.IndexOf("超时") >= 0 || text.IndexOf("未完成") >= 0 ||
+            text.IndexOf("读不到") >= 0 || text.IndexOf("未锁") >= 0 || text.IndexOf("训练中") >= 0)
+            return Color.DarkRed;
+        if (text.IndexOf("已训练") >= 0 || text.IndexOf("已锁定") >= 0) return Color.FromArgb(0, 176, 0);
+        if (text.IndexOf("不可用") >= 0) return Color.DarkOrange;
+        return SystemColors.ControlText;
+    }
+
+    void CopyDisplayReport()
+    {
+        if (lastDisplayReport == null) return;
+        try
+        {
+            string text = lastDisplayReport.ReportText;
+            if (displayLogBuilder.Length > 0)
+                text += "\r\n连接日志:\r\n" + displayLogBuilder.ToString();
+            Clipboard.SetText(text);
+            lblDisplayHint.Text = "已复制诊断+连接日志到剪贴板";
+        }
+        catch (Exception ex)
+        {
+            Log("复制诊断失败: " + ex.Message);
+        }
+    }
+
+    void LoadDisplayLog()
+    {
+        try
+        {
+            if (!File.Exists(displayLogPath)) return;
+            string text = File.ReadAllText(displayLogPath, Encoding.UTF8);
+            if (text.Length > 16000) text = text.Substring(text.Length - 16000);
+            displayLogBuilder.Length = 0;
+            displayLogBuilder.Append(text);
+            if (txtDisplayLog != null)
+            {
+                txtDisplayLog.Text = displayLogBuilder.ToString();
+                txtDisplayLog.SelectionStart = txtDisplayLog.TextLength;
+                txtDisplayLog.ScrollToCaret();
+            }
+        }
+        catch (Exception ex)
+        {
+            Log("读取连接日志失败: " + ex.Message);
+        }
+    }
+
+    void AppendDisplayLog(string text)
+    {
+        displayLogBuilder.Append(text);
+        bool trimmed = false;
+        if (displayLogBuilder.Length > 24000)
+        {
+            displayLogBuilder.Remove(0, displayLogBuilder.Length - 16000);
+            trimmed = true;
+        }
+        if (txtDisplayLog != null)
+        {
+            if (trimmed) txtDisplayLog.Text = displayLogBuilder.ToString();
+            else txtDisplayLog.AppendText(text);
+            txtDisplayLog.SelectionStart = txtDisplayLog.TextLength;
+            txtDisplayLog.ScrollToCaret();
+        }
+        try
+        {
+            if (!string.IsNullOrEmpty(displayLogPath))
+            {
+                FileInfo fi = new FileInfo(displayLogPath);
+                if (fi.Exists && fi.Length > 512 * 1024)
+                {
+                    string old = File.ReadAllText(displayLogPath, Encoding.UTF8);
+                    string keep = old.Length > 200000 ? old.Substring(old.Length - 200000) : old;
+                    File.WriteAllText(displayLogPath, keep, Encoding.UTF8);
+                }
+                File.AppendAllText(displayLogPath, text, Encoding.UTF8);
+            }
+        }
+        catch (IOException)
+        {
+            // 日志落盘失败不影响界面显示和复制。
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // 安装目录不可写时只在界面保留日志。
+        }
+    }
+
+    void CopyDisplayLog()
+    {
+        if (displayLogBuilder.Length == 0) return;
+        try
+        {
+            Clipboard.SetText(displayLogBuilder.ToString());
+        }
+        catch (Exception ex)
+        {
+            Log("复制连接日志失败: " + ex.Message);
+        }
+    }
+
+    void ClearDisplayLog()
+    {
+        if (MessageBox.Show("清空连接日志（包括 40hx-display.log）？", "清空日志", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+        displayLogBuilder.Length = 0;
+        lastDisplayEventKey = "";
+        lastDisplaySnapshot = null;
+        if (txtDisplayLog != null) txtDisplayLog.Text = "";
+        try
+        {
+            if (!string.IsNullOrEmpty(displayLogPath)) File.WriteAllText(displayLogPath, "", Encoding.UTF8);
+        }
+        catch (Exception ex)
+        {
+            Log("清空连接日志失败: " + ex.Message);
+        }
+    }
+
     Label AddLabel(Control parent, int x, int y, int w)
     {
         var l = new Label { Bounds = R(x, y, w, 22), Text = "..." };
@@ -1188,6 +3265,7 @@ public class MainForm : Form
         initialized = true;
         try
         {
+            LoadDisplayLog();
             config = PanelConfig.Load();
             try { int a, b; Core.FanRange(out a, out b); fanMin = a; fanMax = b; } catch { }
             if (fanMin < 0) fanMin = 0;
@@ -1245,6 +3323,7 @@ public class MainForm : Form
             RefreshStripeStatus();
             Log("程序已启动" + (startHidden ? "（后台）" : "") + "（管理员：" + Core.IsAdmin() + "）");
             Log("提示：修改后立即生效；重启电脑后会恢复 BIOS 默认值；勾选“开机保持”可在登录后重放。");
+            if (Visible) RefreshDisplayAsync();
         }
         catch (Exception ex) { Log("初始化失败: " + ex.Message); }
         finally { loading = false; }

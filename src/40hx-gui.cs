@@ -2898,7 +2898,7 @@ public class MainForm : Form
                      s.J5Monitor + "|" + s.J5Edid + "|" + s.J5PathResolution + "|" + s.J5PathRefresh + "|" +
                      s.J5PathPixelClock + "|" + s.J5PathColor + "|" + s.J5PathScan + "|" +
                      s.J5DpLink + "|" + s.J5Aux + "|" + s.J5Handshake + "|" +
-                     s.PathsText + "|" + s.Verdict + "|" + s.Severity + "|" + rawBits;
+                     LogPathsText(s.PathsText) + "|" + s.Verdict + "|" + s.Severity + "|" + rawBits;
         bool changed = key != lastDisplayEventKey;
         if (!changed)
         {
@@ -3083,9 +3083,29 @@ public class MainForm : Form
         return text.Replace("\r\n", "\n").Split(new char[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
     }
 
+    static string LogPathsText(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return "";
+        string[] lines = SplitLogLines(text);
+        bool hasPort = false;
+        for (int i = 0; i < lines.Length; i++)
+        {
+            if (lines[i].StartsWith("J1（") || lines[i].StartsWith("J5（")) { hasPort = true; break; }
+        }
+        if (!hasPort) return text;
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < lines.Length; i++)
+        {
+            if (lines[i].StartsWith("其他（")) continue;
+            if (b.Length > 0) b.Append("\r\n");
+            b.Append(lines[i]);
+        }
+        return b.Length > 0 ? b.ToString() : text;
+    }
+
     static void AppendLogPathsFull(StringBuilder entry, string text)
     {
-        string[] lines = SplitLogLines(text);
+        string[] lines = SplitLogLines(LogPathsText(text));
         entry.Append("路径\r\n");
         if (lines.Length == 0)
         {
@@ -3099,19 +3119,18 @@ public class MainForm : Form
 
     static void AppendLogPathChanges(StringBuilder entry, string beforeText, string afterText)
     {
-        if (beforeText == afterText) return;
-        string[] oldLines = SplitLogLines(beforeText);
-        string[] newLines = SplitLogLines(afterText);
+        string before = LogPathsText(beforeText);
+        string after = LogPathsText(afterText);
+        if (before == after) return;
+        string[] oldLines = SplitLogLines(before);
+        string[] newLines = SplitLogLines(after);
+        HashSet<string> oldSet = new HashSet<string>(oldLines);
+        HashSet<string> newSet = new HashSet<string>(newLines);
         StringBuilder b = new StringBuilder();
-        int max = Math.Max(oldLines.Length, newLines.Length);
-        for (int i = 0; i < max; i++)
-        {
-            string oldLine = i < oldLines.Length ? oldLines[i] : null;
-            string newLine = i < newLines.Length ? newLines[i] : null;
-            if (oldLine == newLine) continue;
-            if (newLine != null) b.Append("  ").Append(newLine).Append("\r\n");
-            else if (oldLine != null) b.Append("  已消失: ").Append(oldLine).Append("\r\n");
-        }
+        for (int i = 0; i < newLines.Length; i++)
+            if (!oldSet.Contains(newLines[i])) b.Append("  ").Append(newLines[i]).Append("\r\n");
+        for (int i = 0; i < oldLines.Length; i++)
+            if (!newSet.Contains(oldLines[i])) b.Append("  已消失: ").Append(oldLines[i]).Append("\r\n");
         if (b.Length > 0)
             entry.Append("路径\r\n").Append(b).Append("\r\n");
     }

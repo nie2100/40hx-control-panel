@@ -11,6 +11,7 @@ DP 链路、AUX 辅助通道和握手状态；“连接日志”分页记录初�
 
 **它不是一键解锁包**，也不负责解锁显卡；它是在解锁后的卡上做日常控制、显示诊断和 PCIe 链路恢复的独立工具。
 项目名、窗口标题、托盘名和 exe 名为英文，界面按钮/标签目前保持简体中文。
+exe、窗口标题栏和托盘统一使用内嵌的风扇图标（矢量源 `src/40hx-app.svg`，多尺寸图标 `src/40hx-app.ico`）。
 
 [![40HX Control Panel](docs/panel.png)](docs/panel.png)
 
@@ -234,11 +235,12 @@ HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be1031
 
 ## 构建
 
-整个程序是一个 C# 源文件加 Win32 manifest：
+整个程序是一个 C# 源文件加 Win32 manifest 和图标资源：
 
 ```
 src\40hx-gui.cs
 src\40hx.manifest
+src\40hx-app.ico
 build.ps1
 ```
 
@@ -254,12 +256,14 @@ PowerShell：
 & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" `
   /nologo /target:winexe /out:"40HX Control Panel.exe" `
   /win32manifest:src\40hx.manifest `
+  /win32icon:src\40hx-app.ico `
   /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
   src\40hx-gui.cs
 ```
 
 源码按 .NET Framework 4.x WinForms 编译，PE32，manifest 要求
 `requireAdministrator` 和 DPI aware。中文源码字符串需要文件保留 UTF-8 BOM。
+`/win32icon` 把 `src\40hx-app.ico` 写入 exe 图标资源；窗口标题栏和托盘从 exe 图标读取同一枚图标。
 
 ## 实测（CMP 40HX，驱动 621.47）
 

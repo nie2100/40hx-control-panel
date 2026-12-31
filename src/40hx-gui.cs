@@ -2996,6 +2996,7 @@ public class MainForm : Form
         GuiApp.LogPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "40hx.log");
         displayLogPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "40hx-display.log");
         Text = "40HX Control Panel";
+        Icon = GuiApp.LoadAppIcon(SystemInformation.IconSize.Width, SystemInformation.IconSize.Height);
         ClientSize = new Size(S(560), S(850));
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -4224,7 +4225,7 @@ public class MainForm : Form
         if (tray == null)
         {
             tray = new NotifyIcon();
-            try { tray.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            tray.Icon = GuiApp.LoadAppIcon(SystemInformation.SmallIconSize.Width, SystemInformation.SmallIconSize.Height);
             if (tray.Icon == null) tray.Icon = SystemIcons.Application;
             tray.Text = "40HX Control Panel";
             trayMenu = new ContextMenuStrip();
@@ -4324,6 +4325,34 @@ public static class GuiApp
     public static string LogPath = "40hx.log";
     static Mutex appMutex;
     static EventWaitHandle showEvent;
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr LoadImage(IntPtr hinst, IntPtr name, uint type, int cx, int cy, uint flags);
+    [DllImport("user32.dll")]
+    static extern bool DestroyIcon(IntPtr hIcon);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr GetModuleHandle(string moduleName);
+
+    public static Icon LoadAppIcon(int width, int height)
+    {
+        if (width > 0 && height > 0)
+        {
+            try
+            {
+                IntPtr handle = LoadImage(GetModuleHandle(null), new IntPtr(32512), 1, width, height, 0);
+                if (handle != IntPtr.Zero)
+                {
+                    try
+                    {
+                        using (var icon = Icon.FromHandle(handle)) return (Icon)icon.Clone();
+                    }
+                    finally { DestroyIcon(handle); }
+                }
+            }
+            catch (Exception) { }
+        }
+        try { return Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (Exception) { return null; }
+    }
 
     [STAThread]
     static void Main(string[] args)

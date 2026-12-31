@@ -786,6 +786,7 @@ public class PanelConfig
     public bool CoreFixed;
     public int FanFloor = -1;
     public bool FanFixed;
+    public bool PcieGen2Only;
 
     public static string FilePath
     {
@@ -817,6 +818,7 @@ public class PanelConfig
                     case "coreFixed": c.CoreFixed = v == "1" || (bool.TryParse(v, out b) && b); break;
                     case "fanFloor": if (int.TryParse(v, out n)) c.FanFloor = n; break;
                     case "fanFixed": c.FanFixed = v == "1" || (bool.TryParse(v, out b) && b); break;
+                    case "pcieGen2Only": c.PcieGen2Only = v == "1" || (bool.TryParse(v, out b) && b); break;
                 }
             }
         }
@@ -834,7 +836,8 @@ public class PanelConfig
             "coreEnabled=" + (CoreEnabled ? "1" : "0"),
             "coreFixed=" + (CoreFixed ? "1" : "0"),
             "fanFloor=" + FanFloor,
-            "fanFixed=" + (FanFixed ? "1" : "0")
+            "fanFixed=" + (FanFixed ? "1" : "0"),
+            "pcieGen2Only=" + (PcieGen2Only ? "1" : "0")
         };
         File.WriteAllLines(FilePath, lines, Encoding.UTF8);
     }
@@ -1030,7 +1033,7 @@ public static class DisplayDiag
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    struct NvI2cInfo
+    internal struct NvI2cInfo
     {
         public uint Version;
         public uint DisplayMask;
@@ -1141,7 +1144,16 @@ public static class DisplayDiag
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     delegate int NvDpAuxChannelControlFn(uint displayId, IntPtr request, uint requestSize);
 
-    static class Nv
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate int NvGetPcieInfoFn(IntPtr gpu, IntPtr data);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate int NvSetPcieSpeedFn(IntPtr gpu, uint speed);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate int NvSetPstateClientLimitsFn(IntPtr gpu, uint client, uint limit);
+
+    internal static class Nv
     {
         static readonly object Gate = new object();
         static bool loaded;
@@ -1159,6 +1171,9 @@ public static class DisplayDiag
         static NvI2cReadFn i2cRead;
         static NvGetDisplayIdsFn getDisplayIds;
         static NvDpAuxChannelControlFn dpAuxControl;
+        static NvGetPcieInfoFn getPcieInfo;
+        static NvSetPcieSpeedFn setPcieSpeed;
+        static NvSetPstateClientLimitsFn setPstateClientLimits;
 
         static Delegate Resolve(QueryInterfaceFn qi, uint id, Type type)
         {
@@ -1202,6 +1217,9 @@ public static class DisplayDiag
                     i2cRead = (NvI2cReadFn)Resolve(qi, 0x2FDE12C5, typeof(NvI2cReadFn));
                     getDisplayIds = (NvGetDisplayIdsFn)Resolve(qi, 0x0078DBA2, typeof(NvGetDisplayIdsFn));
                     dpAuxControl = (NvDpAuxChannelControlFn)Resolve(qi, 0x8EB56969, typeof(NvDpAuxChannelControlFn));
+                    getPcieInfo = (NvGetPcieInfoFn)Resolve(qi, 0xE3795199, typeof(NvGetPcieInfoFn));
+                    setPcieSpeed = (NvSetPcieSpeedFn)Resolve(qi, 0x3BD32008, typeof(NvSetPcieSpeedFn));
+                    setPstateClientLimits = (NvSetPstateClientLimitsFn)Resolve(qi, 0xFDFC7D49, typeof(NvSetPstateClientLimitsFn));
                     if (init == null || enumPhysical == null || getAll == null || getConnected == null || getActive == null)
                     {
                         loadError = "当前驱动缺少必要的显卡接口";
@@ -1311,6 +1329,26 @@ public static class DisplayDiag
         public static int DpAuxChannelControl(uint displayId, IntPtr request, uint requestSize)
         {
             return dpAuxControl == null ? -1 : dpAuxControl(displayId, request, requestSize);
+        }
+
+        public static bool HasPcieControl
+        {
+            get { return getPcieInfo != null && setPcieSpeed != null && setPstateClientLimits != null; }
+        }
+
+        public static int GetPcieInfo(IntPtr gpu, IntPtr data)
+        {
+            return getPcieInfo == null ? -1 : getPcieInfo(gpu, data);
+        }
+
+        public static int SetPcieSpeed(IntPtr gpu, uint speed)
+        {
+            return setPcieSpeed == null ? -1 : setPcieSpeed(gpu, speed);
+        }
+
+        public static int SetPstateClientLimits(IntPtr gpu, uint client, uint limit)
+        {
+            return setPstateClientLimits == null ? -1 : setPstateClientLimits(gpu, client, limit);
         }
     }
 
@@ -2439,6 +2477,460 @@ public static class DisplayDiag
     }
 }
 
+public static class PcieTrain
+{
+    const string PauseKeyPath = "SOFTWARE\\CMP40HX\\PCIePaused";
+    const uint PstateClient = 1;
+    const uint PstateLimitP8 = 8;
+    static readonly uint[] SpeedByGen = { 0, 2500, 5000, 8000 };
+
+    public sealed class LinkState
+    {
+        public bool Ok;
+        public string Error = "";
+        public int Gen;
+        public int Rate;
+        public int Lanes;
+        public int MaxGen;
+        public string PState = "";
+    }
+
+    static string RunSmi(string args, out int exitCode)
+    {
+        exitCode = -1;
+        try
+        {
+            var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "nvidia-smi.exe"));
+            psi.Arguments = args;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            using (var p = Process.Start(psi))
+            {
+                var outTask = p.StandardOutput.ReadToEndAsync();
+                var errTask = p.StandardError.ReadToEndAsync();
+                if (!p.WaitForExit(10000))
+                {
+                    try { p.Kill(); } catch { }
+                    exitCode = 124;
+                    return "";
+                }
+                exitCode = p.ExitCode;
+                return (outTask.Result + errTask.Result).Trim();
+            }
+        }
+        catch (Exception ex) { return ex.Message; }
+    }
+
+    static string FirstLine(string raw)
+    {
+        if (string.IsNullOrEmpty(raw)) return "";
+        foreach (string l in raw.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            return l.Trim();
+        return "";
+    }
+
+    static IntPtr GetGpu(out string error)
+    {
+        error = "";
+        string nvErr;
+        if (!DisplayDiag.Nv.Ensure(out nvErr)) { error = nvErr; return IntPtr.Zero; }
+        if (!DisplayDiag.Nv.HasPcieControl) { error = "当前驱动缺少 PCIe 控制接口"; return IntPtr.Zero; }
+        int rc = DisplayDiag.Nv.Init();
+        if (rc != 0) { error = "NvAPI_Initialize 失败（" + rc + "）"; return IntPtr.Zero; }
+        IntPtr arr = Marshal.AllocHGlobal(IntPtr.Size * 64);
+        try
+        {
+            uint count;
+            rc = DisplayDiag.Nv.EnumPhysical(arr, out count);
+            if (rc != 0 || count == 0) { error = "找不到 NVIDIA 物理显卡（" + rc + "）"; return IntPtr.Zero; }
+            return Marshal.ReadIntPtr(arr, 0);
+        }
+        finally { Marshal.FreeHGlobal(arr); }
+    }
+
+    static bool ReadLink(IntPtr gpu, out int gen, out int rate, out int lanes, out string error)
+    {
+        gen = 0; rate = 0; lanes = 0; error = "";
+        IntPtr buf = Marshal.AllocHGlobal(256);
+        try
+        {
+            byte[] zero = new byte[256];
+            Marshal.Copy(zero, 0, buf, 256);
+            Marshal.WriteInt32(buf, 0, 0x000200A4);
+            int rc = DisplayDiag.Nv.GetPcieInfo(gpu, buf);
+            if (rc != 0) { error = "读取 PCIe 链路失败（NVAPI " + rc + "）"; return false; }
+            // state[1] 随训练状态变化（Gen3=8000，降到 Gen1=2500）；state[0] 恒为 8000，无法检测掉回 Gen1。
+            rate = Marshal.ReadInt32(buf, 4 + 16);
+            lanes = Marshal.ReadInt32(buf, 4 + 16 + 8);
+            // 本工具面向最高 Gen3 的 40HX：8000 以上都归入 Gen3，Gen4/Gen5 不在此工具范围。
+            gen = rate >= 8000 ? 3 : rate >= 5000 ? 2 : rate >= 2500 ? 1 : 0;
+            return true;
+        }
+        finally { Marshal.FreeHGlobal(buf); }
+    }
+
+    static string ReadPState()
+    {
+        int code;
+        string raw = RunSmi("--query-gpu=pstate --format=csv,noheader", out code);
+        return code == 0 ? FirstLine(raw) : "";
+    }
+
+    static int ReadMaxGen()
+    {
+        int code;
+        string raw = RunSmi("--query-gpu=pcie.link.gen.max --format=csv,noheader,nounits", out code);
+        int v;
+        if (code != 0 || !int.TryParse(FirstLine(raw), out v)) return 0;
+        return v;
+    }
+
+    static void ReadPStateAndMax(out string pstate, out int maxGen)
+    {
+        pstate = ""; maxGen = 0;
+        int code;
+        string raw = RunSmi("--query-gpu=pstate,pcie.link.gen.max --format=csv,noheader,nounits", out code);
+        if (code != 0) return;
+        string[] parts = FirstLine(raw).Split(',');
+        if (parts.Length < 2) return;
+        pstate = parts[0].Trim();
+        int v;
+        if (int.TryParse(parts[1].Trim(), out v)) maxGen = v;
+    }
+
+    public static int TargetFor(int maxGen, bool gen2Only)
+    {
+        if (maxGen < 2) return 0;
+        if (gen2Only) return 2;
+        return maxGen >= 3 ? 3 : 2;
+    }
+
+    static string ReadBdf()
+    {
+        int code;
+        string raw = RunSmi("--query-gpu=pci.bus_id --format=csv,noheader", out code);
+        if (code != 0) return "";
+        string line = FirstLine(raw);
+        int colon = line.IndexOf(':');
+        if (colon < 4) return "";
+        string bdf = line.Substring(colon - 4, 4) + line.Substring(colon);
+        return bdf.ToLowerInvariant();
+    }
+
+    static bool IsBdf(string s)
+    {
+        if (s == null || s.Length != 12) return false;
+        if (s[4] != ':' || s[7] != ':' || s[10] != '.' || s[11] != '0') return false;
+        if (s[8] != '0' && s[8] != '1') return false;
+        for (int i = 0; i < 12; i++)
+        {
+            if (i == 4 || i == 7 || i == 10 || i == 11) continue;
+            char c = s[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+        }
+        return true;
+    }
+
+    public static string PauseText()
+    {
+        try
+        {
+            using (var key = Registry.LocalMachine.OpenSubKey(PauseKeyPath, false))
+            {
+                if (key == null) return "";
+                foreach (string name in key.GetValueNames())
+                {
+                    if (!IsBdf(name)) continue;
+                    string v = key.GetValue(name) as string;
+                    if (!string.IsNullOrEmpty(v)) return name + "  " + v;
+                }
+            }
+        }
+        catch (Exception ex) { return "读取暂停标记失败：" + ex.Message; }
+        return "";
+    }
+
+    public static void ClearPauses()
+    {
+        using (var key = Registry.LocalMachine.OpenSubKey(PauseKeyPath, true))
+        {
+            if (key == null) return;
+            foreach (string name in key.GetValueNames())
+            {
+                if (!IsBdf(name)) continue;
+                key.DeleteValue(name, false);
+            }
+        }
+    }
+
+    static void SavePause(string bdf, string reason)
+    {
+        using (var key = Registry.LocalMachine.CreateSubKey(PauseKeyPath))
+        {
+            if (key == null) throw new Exception("无法写入 PCIe 暂停标记");
+            if (reason == null) key.DeleteValue(bdf, false);
+            else
+            {
+                key.SetValue(bdf, DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ") + " " + reason, RegistryValueKind.String);
+                try { key.Flush(); } catch { }
+            }
+        }
+    }
+
+    public static LinkState Collect()
+    {
+        LinkState s = new LinkState();
+        try
+        {
+            string err;
+            IntPtr gpu = GetGpu(out err);
+            if (gpu == IntPtr.Zero) { s.Error = err; return s; }
+            int gen, rate, lanes;
+            string linkErr;
+            if (!ReadLink(gpu, out gen, out rate, out lanes, out linkErr)) { s.Error = linkErr; return s; }
+            s.Gen = gen; s.Rate = rate; s.Lanes = lanes;
+            string ps;
+            int maxGen;
+            ReadPStateAndMax(out ps, out maxGen);
+            s.PState = ps;
+            s.MaxGen = maxGen;
+            s.Ok = true;
+        }
+        catch (Exception ex) { s.Error = ex.Message; }
+        return s;
+    }
+
+    public static string LoadLastResult()
+    {
+        try
+        {
+            if (!File.Exists(GuiApp.LogPath)) return "";
+            string last = "";
+            foreach (string line in File.ReadLines(GuiApp.LogPath))
+            {
+                int i = line.LastIndexOf("PCIe 结果：", StringComparison.Ordinal);
+                if (i >= 0) last = line.Substring(i + "PCIe 结果：".Length).Trim();
+            }
+            return last;
+        }
+        catch { return ""; }
+    }
+
+    public static string Train(Action<string> log, bool gen2Only)
+    {
+        if (log == null) log = delegate { };
+        if (!Core.IsAdmin()) { log("需要管理员权限"); return "失败：需要管理员权限"; }
+        string err;
+        IntPtr gpu = GetGpu(out err);
+        if (gpu == IntPtr.Zero) { log(err); return "失败：" + err; }
+        string paused = PauseText();
+        if (paused != "")
+        {
+            log("请求已暂停：" + paused);
+            return "失败：PCIe 请求已暂停，请彻底断电后解除暂停";
+        }
+        Mutex mtx = null;
+        bool held = false;
+        try
+        {
+            mtx = new Mutex(false, "Global\\40HXPcieTrain");
+            try { held = mtx.WaitOne(0); }
+            catch (AbandonedMutexException) { held = true; }
+            if (!held) { log("已有 PCIe 训练在运行"); return "失败：已有 PCIe 训练在运行"; }
+
+            int curGen, curRate, curLanes;
+            string linkErr;
+            if (!ReadLink(gpu, out curGen, out curRate, out curLanes, out linkErr))
+            {
+                log(linkErr);
+                return "失败：" + linkErr;
+            }
+            log("当前链路：Gen" + curGen + " x" + curLanes + "（" + curRate + " MT/s）");
+            if (curGen < 1) { log("链路配置读取异常，未训练"); return "失败：链路配置读取异常"; }
+            int maxGen = ReadMaxGen();
+            int targetGen = TargetFor(maxGen, gen2Only);
+            if (maxGen < 1) { log("读不到本机最高 PCIe 代数（nvidia-smi）"); return "失败：读不到最高 PCIe 代数"; }
+            log("本机最高 Gen" + maxGen + "，目标 " + (targetGen == 0 ? "无（最高只到 Gen" + maxGen + "）" : "Gen" + targetGen + (gen2Only ? "（只到 Gen2）" : "")));
+            if (targetGen == 0) { log("本机最高只到 Gen" + maxGen + "，无法训练 Gen2/Gen3"); return "失败：本机最高只到 Gen" + maxGen; }
+            if (curGen >= targetGen) { log("已是 Gen" + curGen + "（目标 Gen" + targetGen + "），无需训练"); return "已是 Gen" + curGen + "，无需训练"; }
+            string bdf = ReadBdf();
+            if (!IsBdf(bdf)) { log("读不到 PCI 位置：nvidia-smi pci.bus_id=" + (bdf == "" ? "空" : bdf)); return "失败：读不到 PCI 位置"; }
+
+            bool p8 = false;
+            try
+            {
+                int rc = DisplayDiag.Nv.SetPstateClientLimits(gpu, PstateClient, PstateLimitP8);
+                if (rc != 0) { log("限制到 P8 失败（NVAPI " + rc + "）"); return "失败：无法限制到 P8（NVAPI " + rc + "）"; }
+                var sw = Stopwatch.StartNew();
+                string ps = "";
+                while (sw.ElapsedMilliseconds < 12000)
+                {
+                    Thread.Sleep(300);
+                    ps = ReadPState();
+                    if (ps == "P8") { p8 = true; break; }
+                }
+                if (!p8) { log("12 秒内未进入 P8（当前 " + (ps == "" ? "读不到" : ps) + "）"); return "失败：未进入 P8"; }
+                log("已进入 P8，开始训练");
+
+                for (int gen = curGen; gen <= targetGen; gen++)
+                {
+                    uint speed = SpeedByGen[gen];
+                    SavePause(bdf, "SET_PCIE_SPEED(" + gen + ") interrupted before verified completion");
+                    int src = DisplayDiag.Nv.SetPcieSpeed(gpu, speed);
+                    if (src != 0)
+                    {
+                        log("请求 Gen" + gen + "（" + speed + " MT/s）失败：NVAPI " + src);
+                        return "失败：请求 Gen" + gen + " 返回错误（NVAPI " + src + "）";
+                    }
+                    Thread.Sleep(800);
+                    int ng, nr, nl;
+                    string ne;
+                    if (!ReadLink(gpu, out ng, out nr, out nl, out ne))
+                    {
+                        log("训练后读取失败：" + ne);
+                        return "失败：训练后无法读取链路";
+                    }
+                    log("请求 Gen" + gen + "（" + speed + " MT/s）→ 当前链路 Gen" + ng + " x" + nl + "（" + nr + " MT/s）");
+                    if (ng < gen)
+                    {
+                        SavePause(bdf, "SET_PCIE_SPEED(" + gen + ") did not reach Gen" + gen + " (readback Gen" + ng + ")");
+                        return "失败：请求 Gen" + gen + " 后链路仍为 Gen" + ng;
+                    }
+                    SavePause(bdf, null);
+                }
+
+                int fg, fr, fl;
+                string fe;
+                if (!ReadLink(gpu, out fg, out fr, out fl, out fe) || fg < targetGen)
+                {
+                    SavePause(bdf, "PCIe Gen" + targetGen + " readback failed after training");
+                    log("训练后回读未达到 Gen" + targetGen + "：" + (fe == "" ? "当前 Gen" + fg : fe));
+                    return "失败：训练后回读未达到 Gen" + targetGen;
+                }
+                log("训练成功：当前链路 Gen" + fg + " x" + fl + "（" + fr + " MT/s）");
+                return "成功：PCIe Gen" + fg + " x" + fl;
+            }
+            finally
+            {
+                int rrc = DisplayDiag.Nv.SetPstateClientLimits(gpu, PstateClient, 0);
+                log("恢复 P0：" + (rrc == 0 ? "已恢复" : "失败（NVAPI " + rrc + "）"));
+            }
+        }
+        catch (Exception ex)
+        {
+            log("异常：" + ex.Message);
+            return "失败：" + ex.Message;
+        }
+        finally
+        {
+            if (held)
+            {
+                try { mtx.ReleaseMutex(); } catch { }
+            }
+            if (mtx != null) { try { mtx.Dispose(); } catch { } }
+        }
+    }
+}
+
+public static class PcieTrainTask
+{
+    public const string TaskName = "40HX Control Panel PCIe AutoTrain";
+
+    static string Run(string args)
+    {
+        int code;
+        return Run(args, out code);
+    }
+
+    static string Run(string args, out int exitCode)
+    {
+        var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe"));
+        psi.Arguments = args;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+        psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
+        using (var p = Process.Start(psi))
+        {
+            string o = p.StandardOutput.ReadToEnd();
+            string e = p.StandardError.ReadToEnd();
+            p.WaitForExit();
+            exitCode = p.ExitCode;
+            return (o + e).Trim();
+        }
+    }
+
+    public static bool Exists()
+    {
+        try
+        {
+            int code;
+            string o = Run("/Query /TN \"" + TaskName + "\"", out code);
+            return code == 0 && o.IndexOf(TaskName, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+        catch { return false; }
+    }
+
+    public static void Create(string exePath)
+    {
+        string user = System.Security.SecurityElement.Escape(WindowsIdentity.GetCurrent().Name);
+        string exe = System.Security.SecurityElement.Escape(exePath);
+        string dir = System.Security.SecurityElement.Escape(Path.GetDirectoryName(exePath));
+        string xml = "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
+            "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
+            "  <RegistrationInfo><Description>40HX Control Panel PCIe auto train</Description></RegistrationInfo>\r\n" +
+            "  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" + user + "</UserId><Delay>PT40S</Delay></LogonTrigger></Triggers>\r\n" +
+            "  <Principals><Principal id=\"Author\"><UserId>" + user + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n" +
+            "  <Settings>\r\n" +
+            "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n" +
+            "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n" +
+            "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n" +
+            "    <AllowHardTerminate>true</AllowHardTerminate>\r\n" +
+            "    <StartWhenAvailable>false</StartWhenAvailable>\r\n" +
+            "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n" +
+            "    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n" +
+            "    <Enabled>true</Enabled>\r\n" +
+            "    <Hidden>false</Hidden>\r\n" +
+            "    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n" +
+            "    <WakeToRun>false</WakeToRun>\r\n" +
+            "    <ExecutionTimeLimit>PT3M</ExecutionTimeLimit>\r\n" +
+            "    <Priority>7</Priority>\r\n" +
+            "  </Settings>\r\n" +
+            "  <Actions Context=\"Author\"><Exec><Command>" + exe + "</Command><Arguments>--pcie-autotrain</Arguments><WorkingDirectory>" + dir + "</WorkingDirectory></Exec></Actions>\r\n" +
+            "</Task>";
+        string tmp = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(tmp, xml, new UnicodeEncoding(false, true));
+            int code;
+            string outp = Run("/Create /TN \"" + TaskName + "\" /XML \"" + tmp + "\" /F", out code);
+            if (code != 0 || !Exists()) throw new Exception("创建登录训练任务失败: " + outp);
+            string check = Run("/Query /TN \"" + TaskName + "\" /XML", out code);
+            if (code != 0 ||
+                check.IndexOf("<Arguments>--pcie-autotrain</Arguments>", StringComparison.Ordinal) < 0 ||
+                check.IndexOf("<Command>" + exe + "</Command>", StringComparison.Ordinal) < 0 ||
+                check.IndexOf("<WorkingDirectory>" + dir + "</WorkingDirectory>", StringComparison.Ordinal) < 0 ||
+                check.IndexOf("<Delay>PT40S</Delay>", StringComparison.Ordinal) < 0 ||
+                check.IndexOf("<LogonTrigger>", StringComparison.Ordinal) < 0 ||
+                check.IndexOf("<RunLevel>HighestAvailable</RunLevel>", StringComparison.Ordinal) < 0)
+                throw new Exception("登录训练任务写入后回读校验失败（动作/路径/延迟不匹配）");
+        }
+        finally
+        {
+            try { File.Delete(tmp); } catch { }
+        }
+    }
+
+    public static void Delete()
+    {
+        int code;
+        string outp = Run("/Delete /TN \"" + TaskName + "\" /F", out code);
+        if (Exists()) throw new Exception("删除登录训练任务失败: " + outp);
+    }
+}
+
 public class MainForm : Form
 {
     readonly float dpiScale;
@@ -2467,7 +2959,7 @@ public class MainForm : Form
     volatile bool showRequested;
     System.Windows.Forms.Timer showTimer;
     TabControl tabs;
-    TabPage pageMain, pageDisplay, pageLog;
+    TabPage pageMain, pageDisplay, pageLog, pagePcie;
     ListView lvDisplay;
     Label lblDisplayRaw, lblVerdict;
     Button btnDisplayRefresh, btnDisplayCopy;
@@ -2486,6 +2978,13 @@ public class MainForm : Form
     const int WM_DISPLAYCHANGE = 0x007E;
     const int WM_DEVICECHANGE = 0x0219;
     const int DBT_DEVNODES_CHANGED = 0x0007;
+    Button btnPcieTrain, btnPcieRefresh, btnPcieResume;
+    CheckBox chkPcieAuto;
+    CheckBox chkPcieGen2Only;
+    Label lblPcieLink, lblPciePstate, lblPcieResult;
+    TextBox txtPcieLog;
+    volatile bool pcieBusy;
+    bool pcieInit;
 
     public MainForm(bool startHidden)
     {
@@ -2504,16 +3003,19 @@ public class MainForm : Form
         Font = new Font("Microsoft YaHei UI", 9F);
 
         tabs = new TabControl { Bounds = R(0, 0, 560, 850), Font = new Font("Microsoft YaHei UI", 11F, FontStyle.Bold), SizeMode = TabSizeMode.Fixed };
-        tabs.ItemSize = new Size(S(140), S(34));
+        tabs.ItemSize = new Size(S(130), S(34));
         pageMain = new TabPage("主面板") { Font = this.Font };
         pageMain.UseVisualStyleBackColor = true;
         pageDisplay = new TabPage("显示接口") { Font = this.Font };
         pageDisplay.UseVisualStyleBackColor = true;
         pageLog = new TabPage("连接日志") { Font = this.Font };
         pageLog.UseVisualStyleBackColor = true;
+        pagePcie = new TabPage("PCIe 训练") { Font = this.Font };
+        pagePcie.UseVisualStyleBackColor = true;
         tabs.TabPages.Add(pageMain);
         tabs.TabPages.Add(pageDisplay);
         tabs.TabPages.Add(pageLog);
+        tabs.TabPages.Add(pagePcie);
         Controls.Add(tabs);
 
         var gbStatus = new GroupBox { Text = "状态", Bounds = R(12, 10, 536, 178) };
@@ -2667,9 +3169,15 @@ public class MainForm : Form
         pageMain.Controls.Add(gbLog);
 
         BuildDisplayPage();
+        BuildPciePage();
         Load += (s, e) => Init();
         timer = new System.Windows.Forms.Timer { Interval = 2000 };
-        timer.Tick += (s, e) => { if (Visible && tabs.SelectedTab == pageMain) RefreshStatus(); };
+        timer.Tick += (s, e) =>
+        {
+            if (!Visible) return;
+            if (tabs.SelectedTab == pageMain) RefreshStatus();
+            else if (tabs.SelectedTab == pagePcie) RefreshPcieStatus();
+        };
         timer.Start();
         displayTimer = new System.Windows.Forms.Timer { Interval = 2000 };
         displayTimer.Tick += (s, e) => { if (Visible) RefreshDisplayAsync(); };
@@ -2685,6 +3193,7 @@ public class MainForm : Form
         tabs.SelectedIndexChanged += (s, e) =>
         {
             if (tabs.SelectedTab == pageMain) RefreshStatus();
+            else if (tabs.SelectedTab == pagePcie) RefreshPcieStatus();
             else RefreshDisplayAsync();
         };
         showTimer = new System.Windows.Forms.Timer { Interval = 300 };
@@ -2697,6 +3206,7 @@ public class MainForm : Form
                 if (!timer.Enabled) timer.Start();
                 if (!displayTimer.Enabled) displayTimer.Start();
                 if (tabs.SelectedTab == pageMain) RefreshStatus();
+                else if (tabs.SelectedTab == pagePcie) RefreshPcieStatus();
                 RefreshDisplayAsync();
             }
             else
@@ -2710,6 +3220,12 @@ public class MainForm : Form
         fanKeeper.Message += (m) => { try { if (IsHandleCreated) BeginInvoke(new Action(() => Log(m))); } catch { } };
         FormClosing += (s, e) =>
         {
+            if (pcieBusy && e.CloseReason != CloseReason.WindowsShutDown && e.CloseReason != CloseReason.TaskManagerClosing && e.CloseReason != CloseReason.ApplicationExitCall)
+            {
+                e.Cancel = true;
+                try { MessageBox.Show(this, "PCIe 训练进行中，请等待完成后再退出。", "40HX Control Panel", MessageBoxButtons.OK, MessageBoxIcon.Information); } catch { }
+                return;
+            }
             if (!allowExit && chkKeep.Checked && fanKeeper.IsRunning && e.CloseReason != CloseReason.WindowsShutDown && e.CloseReason != CloseReason.TaskManagerClosing && e.CloseReason != CloseReason.ApplicationExitCall)
             {
                 e.Cancel = true;
@@ -2811,6 +3327,203 @@ public class MainForm : Form
         logBottom.Controls.AddRange(new Control[] { btnLogCopy, btnLogClear, lblLogHint });
         pageLog.Controls.Add(txtDisplayLog);
         pageLog.Controls.Add(logBottom);
+    }
+
+    void BuildPciePage()
+    {
+        var gbPurpose = new GroupBox { Text = "作用（解决什么问题）", Bounds = R(12, 8, 536, 100) };
+        var lblPurpose = new Label { Bounds = R(14, 22, 506, 70), AutoSize = false, Text = "重启、登录或睡眠唤醒后，40HX 的 PCIe 链路可能掉回 Gen1，导致显卡与主板间传输变慢。\r\n这里把链路重新训练到本机最高 Gen3 或 Gen2，再恢复 P0；不改驱动、VBIOS、EFI。\r\n登录后可自动训练；睡眠唤醒后如掉速，点一次『立即训练』即可。" };
+        gbPurpose.Controls.Add(lblPurpose);
+        pagePcie.Controls.Add(gbPurpose);
+
+        var gbLink = new GroupBox { Text = "PCIe 链路", Bounds = R(12, 114, 536, 132) };
+        lblPcieLink = new Label { Bounds = R(14, 24, 506, 22), AutoSize = false, Text = "链路状态：读取中…" };
+        lblPciePstate = new Label { Bounds = R(14, 50, 506, 22), AutoSize = false, Text = "P-State：—" };
+        var lblLinkHint = new Label { Bounds = R(14, 78, 506, 44), AutoSize = false, ForeColor = SystemColors.GrayText, Text = "说明：空闲时 nvidia-smi 可能显示 Gen1（省电降速），属正常；这里显示训练后的链路状态。" };
+        gbLink.Controls.AddRange(new Control[] { lblPcieLink, lblPciePstate, lblLinkHint });
+        pagePcie.Controls.Add(gbLink);
+
+        var gbTrain = new GroupBox { Text = "PCIe 训练（P8 法）", Bounds = R(12, 252, 536, 184) };
+        btnPcieTrain = new Button { Text = "立即训练", Bounds = R(14, 28, 130, 32) };
+        btnPcieTrain.Click += (s, e) => TrainPcie();
+        btnPcieRefresh = new Button { Text = "刷新", Bounds = R(152, 28, 76, 32) };
+        btnPcieRefresh.Click += (s, e) => RefreshPcieStatus();
+        btnPcieResume = new Button { Text = "解除暂停", Bounds = R(236, 28, 90, 32) };
+        btnPcieResume.Click += (s, e) => ClearPciePause();
+        lblPcieResult = new Label { Bounds = R(14, 68, 506, 22), AutoSize = false, AutoEllipsis = true, Text = "上次结果：—" };
+        chkPcieAuto = new CheckBox { Text = "登录后自动训练 PCIe 链路", Bounds = R(14, 98, 230, 24) };
+        chkPcieAuto.CheckedChanged += (s, e) => PcieAutoChanged();
+        chkPcieGen2Only = new CheckBox { Text = "只训练到 Gen2（Gen3 不稳时勾选）", Bounds = R(250, 98, 270, 24) };
+        chkPcieGen2Only.CheckedChanged += (s, e) => PcieGen2Changed();
+        var lblTrainHint = new Label { Bounds = R(14, 126, 506, 44), AutoSize = false, ForeColor = SystemColors.GrayText, Text = "训练约 3~5 秒，期间短暂降频、桌面可能卡一下；结束自动恢复 P0。请求失败会写暂停标记，彻底断电后点『解除暂停』。" };
+        gbTrain.Controls.AddRange(new Control[] { btnPcieTrain, btnPcieRefresh, btnPcieResume, lblPcieResult, chkPcieAuto, chkPcieGen2Only, lblTrainHint });
+        pagePcie.Controls.Add(gbTrain);
+
+        var gbPcieLog = new GroupBox { Text = "训练日志", Bounds = R(12, 444, 536, 336) };
+        txtPcieLog = new TextBox { Bounds = R(14, 22, 506, 300), Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BackColor = Color.White };
+        gbPcieLog.Controls.Add(txtPcieLog);
+        pagePcie.Controls.Add(gbPcieLog);
+    }
+
+    void RefreshPcieStatus()
+    {
+        if (pcieBusy) return;
+        try
+        {
+            var s = PcieTrain.Collect();
+            if (!s.Ok)
+            {
+                lblPcieLink.Text = "链路状态：读取失败（" + s.Error + "）";
+                lblPciePstate.Text = "P-State：读不到";
+            }
+            else
+            {
+                lblPcieLink.Text = "链路状态：Gen" + s.Gen + " x" + s.Lanes + "（" + s.Rate + " MT/s）" + (s.MaxGen > 0 ? "；最高 Gen" + s.MaxGen : "；最高读不到");
+                lblPciePstate.Text = "P-State：" + (string.IsNullOrEmpty(s.PState) ? "读不到" : s.PState);
+            }
+            int target = PcieTrain.TargetFor(s.MaxGen, chkPcieGen2Only.Checked);
+            btnPcieTrain.Text = target > 0 ? "立即训练 Gen" + target : "立即训练";
+        }
+        catch (Exception ex) { lblPcieLink.Text = "链路状态：读取失败（" + ex.Message + "）"; }
+        string last = PcieTrain.LoadLastResult();
+        lblPcieResult.Text = "上次结果：" + (string.IsNullOrEmpty(last) ? "—" : last);
+    }
+
+    void TrainPcie()
+    {
+        if (pcieBusy) return;
+        if (!Core.IsAdmin())
+        {
+            MessageBox.Show(this, "需要管理员权限才能训练 PCIe 链路。", "PCIe 训练", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        string paused = PcieTrain.PauseText();
+        if (paused != "")
+        {
+            MessageBox.Show(this, "PCIe 请求已暂停：\r\n" + paused + "\r\n\r\n请先彻底断开显卡电源；确认恢复后点『解除暂停』再训练。", "PCIe 训练", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        if (MessageBox.Show(this,
+            "即将把显卡临时压到 P8，并按当前目标训练 PCIe 链路（本机最高 Gen3 时到 Gen3；最高 Gen2 或勾选『只训练到 Gen2』时只到 Gen2），结束后恢复 P0。\r\n\r\n训练约 3~5 秒，期间显卡降频、桌面可能短暂卡顿。部分平台可能掉卡或蓝屏（有先例）。\r\n\r\n请确认当前没有满载测试、游戏或挖矿在运行。\r\n\r\n继续？",
+            "训练 PCIe 链路", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+
+        bool gen2Only = chkPcieGen2Only.Checked;
+        pcieBusy = true;
+        btnPcieTrain.Enabled = false;
+        btnPcieRefresh.Enabled = false;
+        btnPcieResume.Enabled = false;
+        chkPcieAuto.Enabled = false;
+        chkPcieGen2Only.Enabled = false;
+        lblPcieResult.Text = "上次结果：训练中…";
+        txtPcieLog.AppendText(DateTime.Now.ToString("HH:mm:ss") + "  开始训练\r\n");
+        var worker = new Thread(() =>
+        {
+            string result;
+            try { result = PcieTrain.Train(OnPcieLog, gen2Only); }
+            catch (Exception ex) { result = "失败：" + ex.Message; }
+            try { OnPcieLog("结果：" + result); } catch { }
+            try
+            {
+                BeginInvoke(new Action(() =>
+                {
+                    pcieBusy = false;
+                    btnPcieTrain.Enabled = true;
+                    btnPcieRefresh.Enabled = true;
+                    btnPcieResume.Enabled = true;
+                    chkPcieAuto.Enabled = true;
+                    chkPcieGen2Only.Enabled = true;
+                    lblPcieResult.Text = "上次结果：" + result;
+                    RefreshPcieStatus();
+                }));
+            }
+            catch { pcieBusy = false; }
+        });
+        worker.IsBackground = false;
+        worker.Start();
+    }
+
+    void OnPcieLog(string s)
+    {
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(new Action<string>(OnPcieLog), s); } catch { }
+            return;
+        }
+        if (txtPcieLog != null) txtPcieLog.AppendText(DateTime.Now.ToString("HH:mm:ss") + "  " + s + "\r\n");
+        try { File.AppendAllText(GuiApp.LogPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  PCIe " + s + "\r\n", Encoding.UTF8); } catch { }
+    }
+
+    void PcieAutoChanged()
+    {
+        if (pcieInit || loading) return;
+        try
+        {
+            if (chkPcieAuto.Checked)
+            {
+                PcieTrainTask.Create(Application.ExecutablePath);
+                Log("已启用登录后自动训练 PCIe 链路（登录后 40 秒）");
+            }
+            else
+            {
+                PcieTrainTask.Delete();
+                Log("已取消登录后自动训练 PCIe 链路");
+            }
+        }
+        catch (Exception ex)
+        {
+            Log("设置登录后自动训练失败: " + ex.Message);
+            pcieInit = true;
+            chkPcieAuto.Checked = !chkPcieAuto.Checked;
+            pcieInit = false;
+            MessageBox.Show(this, "设置登录后自动训练失败：" + ex.Message, "PCIe 自动训练", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    void PcieGen2Changed()
+    {
+        if (pcieInit || loading) return;
+        bool want = chkPcieGen2Only.Checked;
+        bool old = config.PcieGen2Only;
+        config.PcieGen2Only = want;
+        try
+        {
+            config.Save();
+            Log(config.PcieGen2Only ? "PCIe 训练目标：只到 Gen2" : "PCIe 训练目标：自动（按最高能力）");
+        }
+        catch (Exception ex)
+        {
+            Log("保存 PCIe 训练目标失败: " + ex.Message);
+            config.PcieGen2Only = old;
+            pcieInit = true;
+            chkPcieGen2Only.Checked = old;
+            pcieInit = false;
+            MessageBox.Show(this, "保存 PCIe 训练目标失败：" + ex.Message, "PCIe 训练", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        RefreshPcieStatus();
+    }
+
+    void ClearPciePause()
+    {
+        if (pcieBusy) return;
+        string paused = PcieTrain.PauseText();
+        if (paused == "")
+        {
+            MessageBox.Show(this, "当前没有 PCIe 暂停标记。", "PCIe 训练", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        if (MessageBox.Show(this,
+            "检测到暂停记录：\r\n" + paused + "\r\n\r\n只有在已彻底断开显卡电源（关机断电/冷启动）后才能解除；否则再次请求可能掉卡或蓝屏。\r\n\r\n确定解除暂停标记吗？",
+            "解除 PCIe 暂停", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+        try
+        {
+            PcieTrain.ClearPauses();
+            Log("已解除 PCIe 暂停标记");
+            RefreshPcieStatus();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "解除暂停失败：" + ex.Message, "解除 PCIe 暂停", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
     }
 
     void AddDisplayRow(string name)
@@ -3309,6 +4022,14 @@ public class MainForm : Form
         {
             LoadDisplayLog();
             config = PanelConfig.Load();
+            try
+            {
+                pcieInit = true;
+                chkPcieAuto.Checked = PcieTrainTask.Exists();
+                chkPcieGen2Only.Checked = config.PcieGen2Only;
+            }
+            catch { }
+            finally { pcieInit = false; }
             try { int a, b; Core.FanRange(out a, out b); fanMin = a; fanMax = b; } catch { }
             if (fanMin < 0) fanMin = 0;
             if (fanMax > 100) fanMax = 100;
@@ -3363,6 +4084,7 @@ public class MainForm : Form
             if (startHidden) EnsureTray();
 
             RefreshStripeStatus();
+            RefreshPcieStatus();
             Log("程序已启动" + (startHidden ? "（后台）" : "") + "（管理员：" + Core.IsAdmin() + "）");
             Log("提示：修改后立即生效；重启电脑后会恢复 BIOS 默认值；勾选“开机保持”可在登录后重放。");
             if (Visible) RefreshDisplayAsync();
@@ -3626,6 +4348,14 @@ public static class GuiApp
         if (args.Length > 0 && args[0] == "--apply-saved")
         {
             ApplySaved();
+            return;
+        }
+        if (args.Length > 0 && args[0] == "--pcie-autotrain")
+        {
+            var pcieCfg = PanelConfig.Load();
+            string result = PcieTrain.Train(delegate(string line) { AppendLog("PCIe " + line); }, pcieCfg.PcieGen2Only);
+            AppendLog("PCIe 结果：" + result);
+            Environment.ExitCode = (result.StartsWith("成功", StringComparison.Ordinal) || result.StartsWith("已是", StringComparison.Ordinal)) ? 0 : 1;
             return;
         }
         bool startHidden = args.Length > 0 && args[0] == "--background";

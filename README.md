@@ -5,10 +5,11 @@
 监控，以及可选的 V19 显存恒频 7001 MHz 补丁。功耗/核心/风扇/显存监控使用标准
 `nvidia-smi` 和 NVML，其他 NVIDIA 型号经过适配也可使用。
 
+“PCIe 训练”分页可在登录后或手动执行 PCIe 链路训练（P8 法，Gen3 / Gen2 自适应），恢复登录后掉回 Gen1 的链路；
 “显示接口”分页以表格显示 J1/J5 两口的解锁、输出、连接、协议、显示器、EDID、分辨率/刷新率/像素时钟/色彩/扫描、
 DP 链路、AUX 辅助通道和握手状态；“连接日志”分页记录初始状态与后续变化并写入 exe 同目录的 `40hx-display.log`。
 
-**它不是一键解锁包**，也不负责解锁显卡；它是在解锁后的卡上做日常控制的独立工具。
+**它不是一键解锁包**，也不负责解锁显卡；它是在解锁后的卡上做日常控制、显示诊断和 PCIe 链路恢复的独立工具。
 项目名、窗口标题、托盘名和 exe 名为英文，界面按钮/标签目前保持简体中文。
 
 [![40HX Control Panel](docs/panel.png)](docs/panel.png)
@@ -35,6 +36,10 @@ DP 链路、AUX 辅助通道和握手状态；“连接日志”分页记录初�
   - 风扇下限/固定转速未启用：登录任务只执行一次 `--apply-saved`，应用功耗/核心后退出，
     不留下后台进程。
   - 要连风扇设置一起保持：先设置并点“应用下限”或“应用固定”，再勾“开机保持”。
+- **PCIe 训练（P8 法，Gen3 / Gen2 自适应）**：`PCIe 训练` 分页显示当前链路、最高能力和
+  P-State，并可手动或登录后自动重新训练 PCIe 链路。最高能力 Gen3 时训练到 Gen3，最高 Gen2
+  或勾选“只训练到 Gen2”时只训练到 Gen2；训练通过 NVAPI 把显卡临时压到 P8，结束后始终恢复
+  P0；不需要 `40HXInstaller.exe` 或 `nvidiaInspector.exe`，不改驱动、VBIOS、EFI。详细说明见下文。
 - **满载测试**：CUDA 烧机（PTX `sm_75`），用于观察温度、功耗和风扇。主要面向
   Turing；其他架构可能需要改 PTX 目标。
 - **显示接口诊断**：`显示接口` 分页用一张表格显示 J1/J5 的解锁、输出、连接、协议、显示器、
@@ -54,8 +59,9 @@ DP 链路、AUX 辅助通道和握手状态；“连接日志”分页记录初�
    （或从 Release 下载）。
 2. 右键 → 以管理员身份运行。程序通过 manifest 要求管理员权限。
 3. 打开后直接显示当前 GPU 状态，无需安装。
-4. 运行时在 exe 同目录生成 `40hx.log` 和 `40hx-display.log`；启用“开机保持”后生成
-   `40hx-panel.ini`。
+4. 运行时在 exe 同目录生成 `40hx.log` 和 `40hx-display.log`；启用“开机保持”或勾选
+   “只训练到 Gen2”后生成 `40hx-panel.ini`。勾选“登录后自动训练 PCIe 链路”会创建计划任务
+   `40HX Control Panel PCIe AutoTrain`。
 
 环境要求：
 
@@ -66,7 +72,7 @@ DP 链路、AUX 辅助通道和握手状态；“连接日志”分页记录初�
 
 ## 显示接口诊断与连接日志
 
-主窗口分页为 `主面板`、`显示接口`、`连接日志`。显示接口页每 2 秒轮询一次，同时监听
+主窗口分页为 `主面板`、`显示接口`、`连接日志`、`PCIe 训练`。显示接口页每 2 秒轮询一次，同时监听
 Windows 显示配置/设备节点变更事件做即时补采。
 
 ![显示接口状态](docs/display-status.png)
@@ -136,6 +142,43 @@ J1（DP，位 0x400）
 ![连接日志](docs/display-log.png)
 
 隐藏到托盘时暂停记录；重新显示窗口后继续。最小化到任务栏仍继续采样。
+
+## PCIe 训练（P8 法）：Gen3 / Gen2 自适应
+
+`PCIe 训练` 分页用于恢复 CMP 40HX 重启/登录后 PCIe 链路掉回 Gen1 的情况。
+“链路状态”来自 NVAPI `NvAPI_GPU_GetPCIEInfo` 的当前训练状态，“最高 GenX”来自
+`nvidia-smi pcie.link.gen.max`；`nvidia-smi` / Windows PnP 在空闲时可能显示 Gen1（省电降速），
+属正常现象，以本页读数为准。页面顶部的“作用（解决什么问题）”用直白说明提示：重启、登录
+或睡眠唤醒后链路可能掉回 Gen1、导致显卡与主板间传输变慢；本页把链路重新训练到本机最高
+Gen3/Gen2，再恢复 P0，不修改驱动、VBIOS、EFI。
+
+训练目标按本机最高能力和“只训练到 Gen2”勾选决定：
+
+- 本机最高 Gen3 且未勾选：训练到 Gen3（2500 / 5000 / 8000 MT/s）。
+- 本机最高 Gen2，或勾选了“只训练到 Gen2”：训练到 Gen2（2500 / 5000 MT/s），不会请求 Gen3。
+  该勾选写入 `40hx-panel.ini` 的 `pcieGen2Only`，登录任务按同一目标执行；适用于只能解锁到
+  Gen2 或 Gen3 不稳定的客户机。
+- 本机最高 Gen1：拒绝训练并提示。
+
+![PCIe 训练](docs/pcie-train.png)
+
+- **立即训练 Gen3 / Gen2**：确认后临时用 `NvAPI_GPU_SetPstateClientLimits` 把显卡压到 P8，等
+  `nvidia-smi` 确认进入 P8，再用 `NvAPI_GPU_SetCurrentPCIESpeed` 按目标逐级请求，并在每次
+  请求后回读确认；无论成功失败都会恢复 P0（`SetPstateClientLimits(0)`）。按钮文案按当前目标显示。
+- **登录后自动训练 PCIe 链路**：创建当前用户的登录任务 `40HX Control Panel PCIe AutoTrain`
+  （登录后 40 秒，`HighestAvailable`，动作 `--pcie-autotrain`）。取消勾选会删除该任务。
+  不会改动原有的 `40HX PCIe Gen3 Bring-up` 任务。
+- **失败保护**：单实例互斥；每次请求前在
+  `HKLM\SOFTWARE\CMP40HX\PCIePaused\<BDF>` 写暂停标记，验证通过后清除；检测到暂停标记时
+  拒绝训练。若请求失败/掉卡，标记会让后续自动训练停止重试；彻底断电恢复后，可点
+  “解除暂停”（有警告确认）清除标记再试。
+- **日志与结果**：训练过程写入 `40hx.log`（前缀 `PCIe`），本页“训练日志”区显示本次会话的
+  输出，“上次结果”从 `40hx.log` 的最后一条 `PCIe 结果：` 读取。
+- 依赖：驱动需提供上述 NVAPI 私有接口（当前驱动 621.47 实测可用）；GPU 固定索引 0。
+  部分平台请求 Gen3 会返回 `0x40` 并掉卡/蓝屏（已有先例），界面在训练前有确认框；
+  首次使用建议先手动点“立即训练”验证。
+- 本功能不需要 `40HXInstaller.exe`、`nvidiaInspector.exe` 等外部程序，面板仍为单 exe。
+  原理参考 DRACAKING/40HX-Gen3-P8 的“P8 法”，改为 NVAPI 实现。
 
 ## V19 显存恒频补丁（先看这里）
 
@@ -235,6 +278,13 @@ PowerShell：
   转速 45% 的 `--background` 任务也实测通过（启动后实测 43%）。
 - 任务创建已检查 `/Create` 退出码并回读 XML 核对命令、参数、工作目录；带空格的
   `40HX Control Panel.exe` 路径实测通过。
+- PCIe 训练（驱动 621.47，1F07）：Gen1 → P8 → Gen1/Gen2/Gen3 训练到 `8000 MT/s x16`
+  并恢复 P0；勾选“只训练到 Gen2”后目标 Gen2，只请求 2500/5000 并在 `Gen2 x16` 停止；
+  再取消勾选可从 Gen2 继续训练到 Gen3；`--pcie-autotrain` 无界面执行与计划任务
+  `schtasks /Run` 均实测通过（含新任务名 `40HX Control Panel PCIe AutoTrain` 与
+  `--pcie-autotrain` 参数）；“登录后自动训练 PCIe 链路”勾选/取消会创建/删除任务；
+  页面按钮和日志显示实测通过。以上路径均在本卡（最高 Gen3）上测试，真实最高 Gen2 的
+  客户机尚未实测。
 - 显示接口（驱动 621.47，J1→HD TO USB DP 4K60，J5→TCL HDMI 4K60）：表格读取到
   `allOut=0xf00 conn=0x400 active=0x500`；J1 为 DisplayPort、HD TO USB、EDID 已读、
   `DP 链路 5.40 Gbps × 2 通道`、AUX 辅助通道 `正常`、握手 `DPCD 已训练`；J5 为 HDMI、TCL Smart TV、EDID 已读、
@@ -249,7 +299,7 @@ PowerShell：
   日志路径过滤用合成 J1 拔线验证：瞬时 `其他（DP）` 不写入连接日志，只留下 J1 路径消失，
   且不会产生第二条路径条目。
 
-界面截图与显示接口测试使用 asInvoker 测试构建（`docs/panel.png` 的日志区显示“管理员：False”）；
+界面截图来自测试构建（`docs/panel.png` 的日志区显示“管理员：True”）；
 正式发布 exe 带 `requireAdministrator` manifest，两者源码相同。
 
 以上是单卡/单驱动上的结果，其他型号、VBIOS 版本和驱动需要自行验证。
@@ -268,6 +318,13 @@ PowerShell：
 - **登录时序**：登录任务用 `schtasks /Run` 实测过动作，但没有在不同机器上完整走
   真正注销/重启的循环；开机就登录时若驱动尚未就绪，一次性的功耗/核心应用可能失败
   且不会自动重试。首次使用请自行验证。
+- **PCIe 训练依赖驱动私有接口**：`NvAPI_GPU_SetCurrentPCIESpeed`、`SetPstateClientLimits`、
+  `GetPCIEInfo` 是未公开接口，驱动升级后可能变化；训练前请先看“链路状态”。部分平台
+  请求 Gen3 可能 `0x40` 掉卡/蓝屏；失败会留下暂停标记，需彻底断电后手动解除。
+- **PCIe 自动训练只覆盖登录**：没有睡眠/唤醒事件触发；睡眠后掉速需要手动点“立即训练”。
+  自启任务只通过 `schtasks /Run` 实测，未走完整登录/重启循环。
+- **“本机最高 Gen2”的客户机未实测**：自动上限取自 `nvidia-smi pcie.link.gen.max`；
+  Gen2-only 路径已通过“只训练到 Gen2”选项验证，但尚未在真实最高 Gen2 的卡上跑过。
 - **风扇下限以 fan0 目标为判据**：双风扇卡的两个风扇目标可能不同；当前只读 fan0
   的目标，低于下限时把两个风扇都设为下限。
 - **显示接口诊断依赖驱动**：NVAPI 读取失败或功能缺失时显示“读不到”，不能据此判断
@@ -293,6 +350,7 @@ PowerShell：
 - 核心下限 900 MHz 思路参考自
   [S1CCHEN/40HX-Unlock-Tool](https://github.com/S1CCHEN/40HX-Unlock-Tool)。
 - 40HX 解锁上下文参考 [nie2100/40hx-unlock-recovery](https://github.com/nie2100/40hx-unlock-recovery)。
+- Gen3 P8 法参考 [DRACAKING/40HX-Gen3-P8](https://github.com/DRACAKING/40HX-Gen3-P8)。
 
 详见 [CREDITS.md](CREDITS.md)。许可按本仓库 [LICENSE](LICENSE)：允许在自有的
 NVIDIA 显卡上自用、备份、修改；未经作者书面许可禁止再分发、二次打包、改名销售、
